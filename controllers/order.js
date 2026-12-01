@@ -1405,7 +1405,7 @@ router.get(
   isAdmin("admin"),
   catchAsyncErrors(async (req, res) => {
     const oneWeekAgo = new Date();
-    oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
+    oneWeekAgo.setDate(oneWeekAgo.getDate() - 14);
 
     const orders = await Order.find({
       $or: [
