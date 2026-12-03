@@ -1,10 +1,10 @@
-const { sendMessage } = require("./sendMessage");
+import { sendMessage } from "./sendWhatsapp";
 
 /**
  * Convert a Kenyan number to E.164 (+254...). Returns null if it isn't valid.
  * Handles: 0712345678, 712345678, 254712345678, +254712345678
  */
-function toE164Kenya(raw) {
+export function toE164Kenya(raw) {
   if (!raw) return null;
   const digits = String(raw).replace(/[^\d]/g, "");
 
@@ -23,13 +23,13 @@ const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
  * Text the customer and the store about a new order.
  * Never throws, so it's safe to call after the HTTP response has been sent.
  */
-async function notifyOrderPlaced(order) {
+export async function notifyOrderPlaced(order) {
   const isPickup = order.shippingAddress?.shippingType === "pickup";
 
   // shippingAddress.phone first, then fall back to the order's payment phone
   const customerPhone =
     toE164Kenya(order.shippingAddress?.phone) || toE164Kenya(order.phoneNumber);
-  const storePhone = toE164Kenya(process.env.STORE_PHONE);
+  const storePhone = +254112866754;
 
   const customerName =
     order.shippingAddress?.name || order.user?.name || "there";
@@ -92,5 +92,3 @@ async function notifyOrderPlaced(order) {
     }
   });
 }
-
-module.exports = { toE164Kenya, notifyOrderPlaced };
