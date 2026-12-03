@@ -14,6 +14,7 @@ const PromoCode = require("../models/coupon");
 const Location = require("../models/location");
 const { verifyLedgerIntegrity, recordLedgerEntry } = require("../utils/hy");
 const { recordPointsLedgerEntry } = require("../utils/pointsLedger");
+const { notifyOrderPlaced } = require("../middleware/orderNotification");
 
 // In-memory cache (5 min TTL)
 const orderCache = new NodeCache({ stdTTL: 300, checkperiod: 320 });
