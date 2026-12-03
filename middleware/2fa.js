@@ -27,6 +27,7 @@ function hashCode(code) {
 
 async function generateAndSendTwoFactorCode(user) {
   const phone = toE164Kenya(user.phoneNumber);
+  console.log("[2fa] phone:", user.phoneNumber, "->", phone);
 
   if (!user.email && !phone) {
     throw new Error(
