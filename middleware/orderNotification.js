@@ -38,12 +38,13 @@ export async function notifyOrderPlaced(order) {
     .map((i) => `${i.quantity}x ${i.name} (${i.color?.name}, ${i.size})`)
     .join(", ");
 
-  const customerText =
-    `Hi ${customerName}, we've received your order ${order.orderNo}. ` +
-    `Total: ${formatKES(order.totalPrice)}. ` +
-    (isPickup
-      ? "We'll let you know when it's ready for pickup."
-      : "We'll let you know when it's on its way.");
+  const siteUrl = "https://ninetyone.co.ke";
+
+  const customerText = siteUrl
+    ? `Hi ${customerName}, we got your order/tracking no. ${order.orderNo} (${formatKES(order.totalPrice)}). ` +
+      `Track it: ${siteUrl}/trackorder` +
+      `Sign in for exclusive deals: ${siteUrl}`
+    : `Hi ${customerName}, we got your order ${order.orderNo} (${formatKES(order.totalPrice)}). Thank you!`;
 
   const storeText =
     `New order ${order.orderNo}: ${items}. ` +
