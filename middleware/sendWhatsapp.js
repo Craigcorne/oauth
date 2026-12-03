@@ -1,10 +1,11 @@
 import axios from "axios";
 
-/**
- * Send an SMS via the Reawap API.
- 
- */
 export async function sendMessage({ to, text, idempotencyKey }) {
+  // Reawap only accepts 1-100 letters, numbers, dots, dashes or underscores
+  if (idempotencyKey && !/^[A-Za-z0-9._-]{1,100}$/.test(idempotencyKey)) {
+    throw new Error(`Invalid idempotencyKey: ${idempotencyKey}`);
+  }
+
   const headers = {
     Authorization: `Bearer ${process.env.REAWAP_API_KEY}`,
     "Content-Type": "application/json",

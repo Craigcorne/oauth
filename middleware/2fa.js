@@ -29,7 +29,6 @@ async function generateAndSendTwoFactorCode(user) {
   const phone = toE164Kenya(
     user.phoneNumber || user.phone || user.addresses?.[0]?.phone,
   );
-  console.log("[2fa] phone:", user.phoneNumber, "->", phone);
 
   if (!user.email && !phone) {
     throw new Error(
