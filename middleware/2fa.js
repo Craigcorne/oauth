@@ -26,9 +26,7 @@ function hashCode(code) {
 // Keep your existing generateNumericCode, hashCode, CODE_TTL_MINUTES and sendEmail.
 
 async function generateAndSendTwoFactorCode(user) {
-  const phone = toE164Kenya(
-    user.phoneNumber || user.phone || user.addresses?.[0]?.phone,
-  );
+  const phone = toE164Kenya(user.phoneNumber);
 
   if (!user.email && !phone) {
     throw new Error(
@@ -38,9 +36,13 @@ async function generateAndSendTwoFactorCode(user) {
 
   const code = generateNumericCode();
 
+  // Keep expiry as a plain number: user.twoFactorCodeExpire becomes a Date
+  // after save, which breaks the idempotency key.
+  const expiresAt = Date.now() + CODE_TTL_MINUTES * 60 * 1000;
+
   // Store hash + expiry (never store plaintext)
   user.twoFactorCode = hashCode(code);
-  user.twoFactorCodeExpire = Date.now() + CODE_TTL_MINUTES * 60 * 1000;
+  user.twoFactorCodeExpire = expiresAt;
   await user.save({ validateBeforeSave: false });
 
   const message = `Your verification code is ${code}. It expires in ${CODE_TTL_MINUTES} minutes.`;
@@ -68,7 +70,7 @@ async function generateAndSendTwoFactorCode(user) {
           text: message,
           // Unique per code, so retries of this send don't duplicate,
           // but a newly generated code always goes out.
-          idempotencyKey: `2fa-${user._id}-${user.twoFactorCodeExpire}`,
+          idempotencyKey: `2fa-${user._id}-${expiresAt}`,
         }),
     });
   }
