@@ -695,11 +695,14 @@ router.post(
       }
 
       // Fire and forget invoices — log errors but don't fail the order
-      Promise.all(invoicePromises).catch((invErr) => {
-        console.error(
-          "Invoice creation failed (non-critical):",
-          invErr.message,
-        );
+      const invoiceResults = await Promise.allSettled(invoicePromises);
+      invoiceResults.forEach((r) => {
+        if (r.status === "rejected") {
+          console.error(
+            "Invoice creation failed (non-critical):",
+            r.reason?.message,
+          );
+        }
       });
     } catch (err) {
       // ═════════════════════════════════════════════════════════════════════
@@ -738,7 +741,7 @@ router.post(
 
     // ── CLEAR CACHE ──
     clearOrderCache([`my_orders_${userIdStr}`, "all_orders"]);
-
+    await notifyOrderPlaced(order);
     res.status(201).json({
       success: true,
       message: "Order placed successfully",
@@ -753,7 +756,6 @@ router.post(
         total,
       },
     });
-    notifyOrderPlaced(order);
   }),
 );
 
