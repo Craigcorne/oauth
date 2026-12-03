@@ -26,7 +26,9 @@ function hashCode(code) {
 // Keep your existing generateNumericCode, hashCode, CODE_TTL_MINUTES and sendEmail.
 
 async function generateAndSendTwoFactorCode(user) {
-  const phone = toE164Kenya(user.phoneNumber);
+  const phone = toE164Kenya(
+    user.phoneNumber || user.phone || user.addresses?.[0]?.phone,
+  );
   console.log("[2fa] phone:", user.phoneNumber, "->", phone);
 
   if (!user.email && !phone) {
