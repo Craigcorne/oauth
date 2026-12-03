@@ -42,7 +42,8 @@ export async function notifyOrderPlaced(order) {
 
   const customerText = siteUrl
     ? `Hi ${customerName}, we got your order/tracking no. ${order.orderNo} (${formatKES(order.totalPrice)}). ` +
-      `Track it: ${siteUrl}/trackorder``Sign in for exclusive deals: ${siteUrl}`
+      `Track it: ${siteUrl}/trackorder\n\n` +
+      `Sign in for exclusive deals: ${siteUrl}`
     : `Hi ${customerName}, we got your order ${order.orderNo} (${formatKES(order.totalPrice)}). Thank you!`;
 
   const storeText =
