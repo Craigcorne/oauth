@@ -753,6 +753,7 @@ router.post(
         total,
       },
     });
+    notifyOrderPlaced(order);
   }),
 );
 

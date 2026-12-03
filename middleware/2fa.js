@@ -1,6 +1,8 @@
 // utils/twoFactorUtils.js
 const crypto = require("crypto");
 const sendEmail = require("./sendMail");
+const { sendMessage } = require("./sendWhatsapp");
+const { toE164Kenya } = require("./orderNotification");
 // const sendSms = require("./sendSms");
 
 const CODE_LENGTH = 6;
@@ -20,9 +22,16 @@ function hashCode(code) {
  * plaintext code by email (preferred) or SMS.
  * @returns {"email" | "phone"}
  */
+// Add these imports at the top of your existing file.
+// Keep your existing generateNumericCode, hashCode, CODE_TTL_MINUTES and sendEmail.
+
 async function generateAndSendTwoFactorCode(user) {
-  if (!user.email && !user.phoneNumber) {
-    throw new Error("User has no email or phone number to verify against");
+  const phone = toE164Kenya(user.phoneNumber);
+
+  if (!user.email && !phone) {
+    throw new Error(
+      "User has no valid email or phone number to verify against",
+    );
   }
 
   const code = generateNumericCode();
@@ -34,17 +43,54 @@ async function generateAndSendTwoFactorCode(user) {
 
   const message = `Your verification code is ${code}. It expires in ${CODE_TTL_MINUTES} minutes.`;
 
+  const channels = [];
+
   if (user.email) {
-    await sendEmail({
-      email: user.email,
-      subject: "Your verification code",
-      html: `<p>${message}</p>`,
+    channels.push({
+      name: "email",
+      send: () =>
+        sendEmail({
+          email: user.email,
+          subject: "Your verification code",
+          html: `<p>${message}</p>`,
+        }),
     });
-    return "email";
   }
 
-  // await sendSms(user.phoneNumber, message);
-  // return "phone";
+  if (phone) {
+    channels.push({
+      name: "phone",
+      send: () =>
+        sendMessage({
+          to: phone,
+          text: message,
+          // Unique per code, so retries of this send don't duplicate,
+          // but a newly generated code always goes out.
+          idempotencyKey: `2fa-${user._id}-${user.twoFactorCodeExpire}`,
+        }),
+    });
+  }
+
+  // Send on all channels in parallel; one failing shouldn't block the other
+  const results = await Promise.allSettled(channels.map((c) => c.send()));
+
+  const delivered = [];
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") {
+      delivered.push(channels[i].name);
+    } else {
+      console.error(
+        `[2fa] ${channels[i].name} delivery failed:`,
+        r.reason?.message,
+      );
+    }
+  });
+
+  if (delivered.length === 0) {
+    throw new Error("Failed to deliver verification code");
+  }
+
+  return delivered;
 }
 
 /**
