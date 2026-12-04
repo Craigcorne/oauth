@@ -25,6 +25,7 @@ const feed = require("./controllers/feeds");
 const mongoose = require("mongoose");
 const connectDatabase = require("./config/db");
 const app = express();
+const { reawapWebhook } = require("./middleware/reawapWebhook");
 
 require("./config/passport");
 const port = 5000;
@@ -95,7 +96,11 @@ app.use((req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
   next();
 });
-
+app.post(
+  "/webhooks/reawap",
+  express.raw({ type: "application/json" }),
+  reawapWebhook,
+);
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
