@@ -38,7 +38,7 @@ const answers = [
       "mnapatikana wapi",
     ],
     answer:
-      "You are welcome! You can find us at Hison Plaza, biashara street 2nd floor shop 203. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
+      "You are welcome! You can find us at Hison Plaza, biashara street 2nd floor shop 203We're open  Mon-Sat 10am-7pm. Orders on the website are accepted 24/7. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
   },
   {
     name: "delivery",
@@ -88,7 +88,7 @@ const answers = [
       "rudisha",
     ],
     answer:
-      "[EDIT: Returns policy, e.g. Returns/exchanges within 7 days with the tag attached.] For help with a return call " +
+      "Returns policy, e.g. Returns/exchanges within 7 days with the tag attached. For help with a return call " +
       SUPPORT +
       ".",
   },
