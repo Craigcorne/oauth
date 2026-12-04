@@ -33,7 +33,7 @@ const answers = [
       "located",
       "address",
       "directions",
-      "visit",
+
       "mko wapi",
       "mnapatikana wapi",
     ],
