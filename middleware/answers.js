@@ -38,7 +38,7 @@ const answers = [
       "mnapatikana wapi",
     ],
     answer:
-      "You can find us at Hison Plaza, biashara street 2nd floor shop 203. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
+      "You are welcome! You can find us at Hison Plaza, biashara street 2nd floor shop 203. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
   },
   {
     name: "delivery",
@@ -160,8 +160,7 @@ const answers = [
       "good afternoon",
       "good evening",
     ],
-    answer:
-      "Hi! Welcome to ninetyone. Ask about delivery, payments or returns, or send your order number (ORD-XXXXXXXX) to track it.",
+    answer: "Hi! Welcome to ninetyone.How can i help you today.",
   },
 ];
 

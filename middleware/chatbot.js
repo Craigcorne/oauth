@@ -1,149 +1,599 @@
-const { sendMessage } = require("./sendWhatsapp");
-const { toE164Kenya } = require("./orderNotification");
-const { matchAnswer, SUPPORT } = require("./answers");
-const { productReply } = require("./products");
-const Order = require("../models/order");
-const SITE = (process.env.SITE_URL || "www.ninetyone.co.ke").replace(/\/$/, "");
+const mongoose = require("mongoose");
+const Product = require("../models/product"); // <-- adjust to your Product model path
 
-const ORDER_NO = /\bORD-[A-F0-9]{8}\b/i;
-const ORDER_WORD = /\b(order|oda|agizo|parcel|package)\b/i;
-const STATUS_WORD =
-  /\b(track|tracking|status|where|wapi|arrive|ready|late|yet|when)\b/i;
+const SITE = (process.env.SITE_URL || "https://www.ninetyone.co.ke").replace(
+  /\/$/,
+  "",
+);
+const productUrl = (p) => (SITE ? `${SITE}/product/${p.slug}` : ""); // <-- adjust to your product page route
 
-const STATUS_TEXT = {
-  Processing: "is being prepared",
-  Shipped: "is on its way to you",
-  Delivered: "has been completed/delivered",
-  Cancelled: "was cancelled",
-};
+const CATALOG_TTL_MS = 5 * 60 * 1000; // product list (names/categories) refreshed every 5 min
+const CONTEXT_TTL_MS = 30 * 60 * 1000; // remember the product a customer is looking at for 30 min
+const CARD_LIMIT = 4; // how many product cards (photo + price + sizes) to send for a category
 
 const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
 
-function orderReply(order) {
-  const what = STATUS_TEXT[order.status] || `status: ${order.status}`;
-  const link = SITE ? `\nTrack: ${SITE}/track/${order.orderNo}` : "";
-  return `Order *${order.orderNo}* ${what}. Total ${formatKES(order.totalPrice)}.${link}`;
-}
+// ── What is each customer doing right now? ──────────────────────────────────
+// Stored in MongoDB (not in memory) because serverless instances don't share memory:
+// the customer's "L" or "2" must still work if a different instance handles it.
+const ChatContext =
+  mongoose.models.ChatContext ||
+  mongoose.model(
+    "ChatContext",
+    new mongoose.Schema({
+      phone: { type: String, unique: true, index: true },
+      productId: String, // the product they're looking at (for "L", "black"...)
+      awaiting: String, // "category" while we wait for them to pick from the category menu
+      options: [String], // the categories we offered, in order
+      updatedAt: { type: Date, default: Date.now, expires: 1800 }, // MongoDB auto-deletes after 30 min
+    }),
+  );
 
-// Only reveal an order to the phone number that placed it
-const ownedBy = (order, phone) =>
-  [order.phoneNumber, order.shippingAddress?.phone]
-    .map(toE164Kenya)
-    .includes(phone);
-
-async function findLatestOrderByPhone(phone) {
-  const tail = new RegExp(`${phone.slice(-9)}$`);
-  return Order.findOne({
-    $or: [{ phoneNumber: tail }, { "shippingAddress.phone": tail }],
-  })
-    .sort({ createdAt: -1 })
-    .lean();
-}
-
-/** Decide what to reply to one customer message. Returns a string or an array of reply items. */
-async function getReply(phone, text) {
-  // 1) They sent an order number
-  const match = text.match(ORDER_NO);
-  if (match) {
-    const orderNo = match[0].toUpperCase();
-    const order = await Order.findOne({ orderNo }).lean();
-    if (!order)
-      return `We couldn't find order ${orderNo}. Please check the number or call ${SUPPORT}.`;
-    if (!ownedBy(order, phone)) {
-      return `That order isn't linked to this number. Please message from the phone used for the order, or call ${SUPPORT}.`;
-    }
-    return orderReply(order);
-  }
-
-  // 2) They're asking about an order without giving the number: use their latest
-  if (ORDER_WORD.test(text) && STATUS_WORD.test(text)) {
-    const order = await findLatestOrderByPhone(phone);
-    return order
-      ? orderReply(order)
-      : `We couldn't find an order for this number. Send your order number like ORD-XXXXXXXX or call ${SUPPORT}.`;
-  }
-
-  // 3) Products: ads, categories ("jeans"), sizes and colors
+async function saveState(phone, fields) {
   try {
-    const productAnswer = await productReply(phone, text);
-    if (productAnswer) return productAnswer;
+    await ChatContext.updateOne(
+      { phone },
+      { $set: { ...fields, updatedAt: new Date() } },
+      { upsert: true },
+    );
   } catch (err) {
-    console.error("[chatbot] product lookup failed:", err.message);
+    console.error("[products] could not save context:", err.message);
+  }
+}
+
+const remember = (phone, productId) =>
+  saveState(phone, { productId, awaiting: null, options: [] });
+const settle = (phone) => saveState(phone, { awaiting: null, options: [] });
+const askCategory = (phone, options) =>
+  saveState(phone, { productId: null, awaiting: "category", options });
+
+async function getState(phone) {
+  try {
+    const doc = await ChatContext.findOne({ phone }).lean();
+    if (doc && Date.now() - new Date(doc.updatedAt).getTime() < CONTEXT_TTL_MS)
+      return doc;
+  } catch (err) {
+    console.error("[products] could not read context:", err.message);
+  }
+  return null;
+}
+
+// ── Text helpers ────────────────────────────────────────────────────────────
+const words = (s) =>
+  String(s)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(" ")
+    .filter(Boolean);
+
+// "jeans" -> "jean", "shirts" -> "shirt" so singular/plural both match
+const stem = (w) =>
+  w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w;
+
+const mk = (s) => {
+  const w = words(s).map(stem);
+  return w.length ? { phrase: ` ${w.join(" ")} `, words: new Set(w) } : null;
+};
+
+const STOP = new Set([
+  "hello",
+  "have",
+  "more",
+  "info",
+  "this",
+  "that",
+  "product",
+  "price",
+  "much",
+  "what",
+  "size",
+  "color",
+  "colour",
+  "there",
+  "your",
+  "want",
+  "need",
+  "please",
+  "with",
+  "from",
+  "about",
+  "available",
+  "stock",
+  "looking",
+  "interested",
+  "show",
+  "give",
+  "send",
+  "does",
+  "sell",
+  "tell",
+  "like",
+  "know",
+  "detail",
+  "item",
+  "information",
+]);
+
+// Ad "click to chat" messages and similar generic info requests
+const INFO_INTENT =
+  /\b(more info|info on|information on|more details|this product|this item|this one|interested in)\b/i;
+
+// "What do you sell?" / "send me your catalog"
+const CATALOG_INTENT =
+  /\b(catalog|catalogue|products|collection|collections|what do you (sell|have)|what you (sell|have)|bidhaa|menu|browse)\b/i;
+// "all", used on its own after the category menu, or with a catalog request ("all products")
+const ALL_WORD = /\b(all|everything|yote)\b/i;
+
+// ── Catalog (names + categories, cached per instance) ───────────────────────
+let catalog = { at: 0, items: [] };
+
+async function getCatalog() {
+  if (catalog.items.length && Date.now() - catalog.at < CATALOG_TTL_MS)
+    return catalog.items;
+
+  const docs = await Product.find({ isActive: true })
+    .select("name slug basePrice sold category.name subcategory.name")
+    .lean();
+
+  catalog = {
+    at: Date.now(),
+    items: docs.map((d) => ({
+      id: String(d._id),
+      name: d.name,
+      price: d.basePrice,
+      sold: d.sold || 0,
+      category: d.category?.name || "",
+      subcategory: d.subcategory?.name || "",
+      n: mk(d.name),
+      c: mk(d.category?.name),
+      s: mk(d.subcategory?.name),
+    })),
+  };
+  return catalog.items;
+}
+
+// One product, fetched fresh so stock is accurate
+async function loadProduct(id) {
+  const d = await Product.findOne({ _id: id, isActive: true })
+    .select("name slug brand basePrice originalPrice variants")
+    .lean();
+  if (!d) return null;
+
+  return {
+    name: d.name,
+    slug: d.slug,
+    brand: d.brand,
+    price: d.basePrice,
+    originalPrice: d.originalPrice,
+    variants: (d.variants || []).map((v) => ({
+      color: v.color?.name || "Default",
+      image: v.images?.[0]?.url || null,
+      sizes: (v.sizes || []).map((s) => ({
+        size: String(s.size).toUpperCase(),
+        stock: Number(s.stock) || 0,
+      })),
+    })),
+  };
+}
+
+// ── Stock helpers (derived from variants, never from availableColors) ──────
+const SIZE_ORDER = [
+  "XXS",
+  "XS",
+  "S",
+  "M",
+  "L",
+  "XL",
+  "XXL",
+  "3XL",
+  "4XL",
+  "5XL",
+];
+const sizeRank = (s) => {
+  const i = SIZE_ORDER.indexOf(s);
+  if (i !== -1) return i;
+  const n = parseFloat(s); // numeric sizes like 30, 32, 34 sort after letter sizes
+  return Number.isNaN(n) ? 1000 : 100 + n;
+};
+const sortSizes = (arr) => [...arr].sort((a, b) => sizeRank(a) - sizeRank(b));
+
+const stockOf = (v, size) => v.sizes.find((s) => s.size === size)?.stock || 0;
+const inStockSizes = (v) =>
+  sortSizes(v.sizes.filter((s) => s.stock > 0).map((s) => s.size));
+
+function stockSummary(p) {
+  const colors = [];
+  const sizes = [];
+  for (const v of p.variants) {
+    const avail = inStockSizes(v);
+    if (!avail.length) continue;
+    colors.push(v.color);
+    avail.forEach((s) => sizes.includes(s) || sizes.push(s));
+  }
+  return { colors, sizes: sortSizes(sizes) };
+}
+
+// A product photo to send. With a color, only that color's own photo is used.
+function imageFor(p, color) {
+  if (color) return p.variants.find((v) => v.color === color)?.image || null;
+  const inStock = p.variants.find((v) => v.image && inStockSizes(v).length);
+  return (inStock || p.variants.find((v) => v.image))?.image || null;
+}
+
+const priceLine = (p) =>
+  `*${p.name}*${p.brand ? ` (${p.brand})` : ""} - ${formatKES(p.price)}` +
+  (p.originalPrice > p.price ? ` (was ${formatKES(p.originalPrice)})` : "");
+
+// A reply item is a string, or { text, mediaUrl } for a photo with a caption
+const withPhoto = (text, mediaUrl) => (mediaUrl ? { text, mediaUrl } : text);
+
+// ── Replies ─────────────────────────────────────────────────────────────────
+function detailsReply(p) {
+  const { colors, sizes } = stockSummary(p);
+  const link = productUrl(p);
+
+  if (!colors.length) {
+    return [
+      `${priceLine(p)}\nSorry, this is currently out of stock.${SITE ? `\nSee similar: ${SITE}` : ""}`,
+    ];
   }
 
-  // 4) Saved answers
+  const first = p.variants.find((v) => inStockSizes(v).length);
+  const example = `${inStockSizes(first)[0]} ${first.color}`;
+
+  const text =
+    `${priceLine(p)}\n\n*Colors:* ${colors.join(", ")}\n*Sizes:* ${sizes.join(", ")}\n\n` +
+    `Reply with a size and color to check stock, e.g. "${example}".` +
+    (link ? `\n\nOrder: ${link}` : "");
+
+  return [withPhoto(text, imageFor(p))];
+}
+
+function parseWants(p, text) {
+  const toks = words(text);
+  const sizeSet = new Set();
+  const colorNames = [];
+  for (const v of p.variants) {
+    if (!colorNames.includes(v.color)) colorNames.push(v.color);
+    v.sizes.forEach((s) => sizeSet.add(s.size));
+  }
+
+  const wordMap = { small: "S", medium: "M", large: "L" };
+  let size = null;
+  toks.forEach((t, i) => {
+    if (size) return;
+    const cand = (wordMap[t] || t).toUpperCase();
+    if (!sizeSet.has(cand)) return;
+
+    // Bare S / M / L letters are easy to hit by accident ("I'm"), so be strict
+    if (cand.length === 1 && !wordMap[t]) {
+      const prev = toks[i - 1];
+      const ok =
+        toks.length <= 4 ||
+        toks.includes("size") ||
+        prev === "in" ||
+        prev === "size";
+      if (!ok || prev === "i") return;
+    }
+    size = cand;
+  });
+
+  const padded = ` ${toks.join(" ")} `;
+  const color =
+    colorNames.find((c) => padded.includes(` ${words(c).join(" ")} `)) ||
+    colorNames.find((c) =>
+      words(c).some((w) => w.length >= 4 && toks.includes(w)),
+    ) ||
+    null;
+
+  return { size, color };
+}
+
+function availabilityReply(p, { size, color }) {
+  const link = productUrl(p);
+  const order = link ? `\n\nOrder: ${link}` : "";
+  const { sizes: allSizes, colors: allColors } = stockSummary(p);
+  const colorV = color && p.variants.find((v) => v.color === color);
+  let text;
+  let photoColor = null;
+
+  if (size && color) {
+    const stock = stockOf(colorV, size);
+    if (stock > 0) {
+      text = `Yes! *${p.name}* in ${color}, size ${size} is in stock${stock <= 3 ? ` (only ${stock} left)` : ""}. ${formatKES(p.price)}.${order}`;
+      photoColor = color;
+    } else {
+      const otherColors = p.variants
+        .filter((v) => stockOf(v, size) > 0)
+        .map((v) => v.color);
+      const otherSizes = inStockSizes(colorV);
+      text =
+        `Sorry, ${color} in size ${size} is out of stock.` +
+        (otherColors.length
+          ? ` Size ${size} is available in: ${otherColors.join(", ")}.`
+          : "") +
+        (otherSizes.length
+          ? ` ${color} is available in sizes: ${otherSizes.join(", ")}.`
+          : "") +
+        order;
+    }
+  } else if (size) {
+    const colors = p.variants
+      .filter((v) => stockOf(v, size) > 0)
+      .map((v) => v.color);
+    text = colors.length
+      ? `*${p.name}* in size ${size} is available in: ${colors.join(", ")}. Reply with a color to confirm.${order}`
+      : `Sorry, size ${size} is out of stock.` +
+        (allSizes.length ? ` Available sizes: ${allSizes.join(", ")}.` : "") +
+        order;
+  } else {
+    const sizes = inStockSizes(colorV);
+    if (sizes.length) {
+      text = `*${p.name}* in ${color} is available in sizes: ${sizes.join(", ")}. Reply with your size.${order}`;
+      photoColor = color;
+    } else {
+      text =
+        `Sorry, ${color} is out of stock.` +
+        (allColors.length
+          ? ` Available colors: ${allColors.join(", ")}.`
+          : "") +
+        order;
+    }
+  }
+
+  return [withPhoto(text, photoColor && imageFor(p, photoColor))];
+}
+
+// One product as a card: price, sizes and colors that are actually in stock
+function cardText(p) {
+  const { colors, sizes } = stockSummary(p);
+  const link = productUrl(p);
+  if (!colors.length) return `${priceLine(p)}\nOut of stock right now.`;
   return (
-    matchAnswer(text) ||
-    `Sorry, I didn't get that. Ask about delivery, payment or returns, send your order number, or call ${SUPPORT}.`
+    `${priceLine(p)}\n*Sizes:* ${sizes.join(", ")}\n*Colors:* ${colors.join(", ")}` +
+    (link ? `\n${link}` : "")
   );
 }
 
-// Reply ids can contain only letters, numbers, dots, dashes, colons, underscores
-const safeKey = (s) =>
-  String(s)
-    .replace(/[^A-Za-z0-9._:-]/g, "_")
-    .slice(0, 100);
+// A category / search with several matches: send each product as its own photo card
+async function cardsReply(items, heading) {
+  const candidates = [...items]
+    .sort((a, b) => b.sold - a.sold)
+    .slice(0, CARD_LIMIT * 2);
+  const loaded = (
+    await Promise.all(candidates.map((i) => loadProduct(i.id)))
+  ).filter(Boolean);
 
-// A reply item is a string, or { text, mediaUrl } (a photo with a caption)
-async function sendReplies(phone, msgId, reply) {
-  const items = [].concat(reply);
+  // Products with stock first, best sellers first within each group
+  const hasStock = (p) => stockSummary(p).colors.length > 0;
+  const products = loaded
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => hasStock(b.p) - hasStock(a.p) || a.idx - b.idx)
+    .slice(0, CARD_LIMIT)
+    .map((x) => x.p);
 
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const text = typeof item === "string" ? item : item.text;
-    const idempotencyKey = safeKey(`reply-${msgId}-${i}`); // a retry never double-replies
+  if (!products.length) return null;
 
-    try {
-      if (item.mediaUrl) {
-        await sendMessage({
-          to: phone,
-          type: "image",
-          mediaUrl: item.mediaUrl,
-          text,
-          idempotencyKey,
-        });
-      } else {
-        await sendMessage({ to: phone, text, idempotencyKey });
-      }
-    } catch (err) {
-      // The photo couldn't be downloaded: still send the details as plain text
-      if (item.mediaUrl && err.code === "media_unavailable") {
-        await sendMessage({ to: phone, text, idempotencyKey });
-      } else {
-        throw err;
-      }
-    }
+  const cards = products.map((p) => ({
+    text: cardText(p),
+    mediaUrl: imageFor(p),
+  }));
+
+  // Closing hint on the last card: how to check a specific size
+  const lead = products.find(hasStock);
+  let hint = "";
+  if (lead) {
+    const v = lead.variants.find((x) => inStockSizes(x).length);
+    hint = `\n\nReply with a product name and your size to check stock, e.g. "${lead.name} ${inStockSizes(v)[0]}".`;
   }
+  if (items.length > products.length && SITE) hint += `\nSee all: ${SITE}`;
+  cards[cards.length - 1].text += hint;
+
+  return [`*${heading}*`, ...cards.map((c) => withPhoto(c.text, c.mediaUrl))];
+}
+
+async function showProduct(phone, id, text) {
+  const p = await loadProduct(id);
+  if (!p) return null;
+  await remember(phone, id);
+  const wants = parseWants(p, text);
+  return wants.size || wants.color
+    ? availabilityReply(p, wants)
+    : detailsReply(p);
+}
+
+const categoryOf = (i) => i.category || i.subcategory;
+
+// "Pick a category" menu. The customer can answer with a number, a name, or ALL.
+async function menuReply(phone, items, intro) {
+  const map = new Map();
+  for (const i of items) {
+    const c = categoryOf(i);
+    if (!c) continue;
+    const e = map.get(c) || { name: c, count: 0, sold: 0 };
+    e.count += 1;
+    e.sold += i.sold;
+    map.set(c, e);
+  }
+  const cats = [...map.values()].sort((a, b) => b.sold - a.sold).slice(0, 10);
+  if (!cats.length) return null;
+
+  await askCategory(
+    phone,
+    cats.map((c) => c.name),
+  );
+  const lines = cats.map((c, n) => `${n + 1}. ${c.name} (${c.count})`);
+  return [
+    `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name, or *ALL* to see every product.` +
+      (SITE ? `\nBrowse: ${SITE}` : ""),
+  ];
+}
+
+// "ALL": every product in stock as a compact list (name, price, sizes), grouped by category.
+// Split into several messages if it's long. Photos stay on request (reply with a product name).
+async function allProductsReply(phone, items, heading) {
+  await settle(phone);
+
+  const ids = new Set(items.map((i) => i.id));
+  const docs = await Product.find({ isActive: true })
+    .select("name basePrice sold category.name subcategory.name variants.sizes")
+    .lean();
+
+  const rows = docs
+    .filter((d) => ids.has(String(d._id)))
+    .map((d) => {
+      const sizes = new Set();
+      for (const v of d.variants || []) {
+        for (const s of v.sizes || [])
+          if (Number(s.stock) > 0) sizes.add(String(s.size).toUpperCase());
+      }
+      return {
+        name: d.name,
+        price: d.basePrice,
+        sold: d.sold || 0,
+        cat: d.category?.name || d.subcategory?.name || "Other",
+        sizes: sortSizes([...sizes]),
+      };
+    })
+    .filter((r) => r.sizes.length) // in stock only
+    .sort((a, b) => b.sold - a.sold);
+
+  if (!rows.length) return null;
+
+  const groups = new Map();
+  for (const r of rows) {
+    if (!groups.has(r.cat)) groups.set(r.cat, []);
+    groups.get(r.cat).push(r);
+  }
+
+  // WhatsApp allows 4,096 characters per message; stay well under
+  const chunks = [];
+  let cur = `*${heading}* (${rows.length} in stock)`;
+  const push = (line) => {
+    if (cur && (cur + "\n" + line).length > 3500) {
+      chunks.push(cur);
+      cur = "";
+    }
+    cur = cur ? `${cur}\n${line}` : line;
+  };
+
+  for (const [cat, list] of groups) {
+    push(`\n*${cat}*`);
+    list.forEach((r) =>
+      push(`- ${r.name} - ${formatKES(r.price)} (${r.sizes.join(", ")})`),
+    );
+  }
+  cur +=
+    `\n\nReply with a product name to get its photo, sizes and colors.` +
+    (SITE ? `\nBrowse: ${SITE}` : "");
+  chunks.push(cur.trim());
+  return chunks;
+}
+
+// A category (or search) with one or more products
+async function categoryReply(
+  phone,
+  group,
+  label,
+  { wantsAll = false, text = "" } = {},
+) {
+  if (group.length === 1) return showProduct(phone, group[0].id, text);
+  if (wantsAll) return allProductsReply(phone, group, `All ${label}`);
+  await settle(phone);
+  return cardsReply(group, `Here's what we have in ${label}:`);
 }
 
 /**
- * Handle one inbound WhatsApp message (the `data` of a message.received webhook event).
+ * Handles ads ("more info on this product"), "what do you sell?" (category menu),
+ * "ALL", product names, categories ("jeans") and size/color follow-ups.
+ * Returns an array of reply items (string, or { text, mediaUrl }), or null
+ * if the message isn't about products.
  */
-async function handleInboundMessage(msg) {
-  // msg.from is digits only, e.g. "254712345678"
-  const phone =
-    toE164Kenya(msg.from) ||
-    (msg.from ? `+${String(msg.from).replace(/\D/g, "")}` : null);
-  if (!phone) return;
+async function productReply(phone, text) {
+  const items = await getCatalog();
+  const t = ` ${words(text).map(stem).join(" ")} `;
+  const state = await getState(phone);
 
-  const text = (msg.text || "").trim();
+  // 1) A product named in the message (longest name wins)
+  const named = items
+    .filter((i) => i.n && t.includes(i.n.phrase))
+    .sort((a, b) => b.n.phrase.length - a.n.phrase.length)[0];
+  if (named) return showProduct(phone, named.id, text);
 
-  // A photo, voice note, sticker... with no caption
-  if (!text) {
-    if (["image", "audio", "video", "document"].includes(msg.type)) {
-      await sendReplies(
-        phone,
-        msg.id,
-        `Thanks! I can only read text messages here. Type your question, or call us on ${SUPPORT}.`,
-      );
+  // 2) Follow-up about the product they were just looking at ("L", "black", "XL light blue")
+  if (state?.productId) {
+    const p = await loadProduct(state.productId);
+    if (p) {
+      const wants = parseWants(p, text);
+      if (wants.size || wants.color) {
+        await remember(phone, state.productId); // keep the 30 minutes rolling
+        return availabilityReply(p, wants);
+      }
     }
-    return;
   }
 
-  if (/^\s*(stop|unsubscribe)\s*$/i.test(text)) return; // Reawap handles opt-outs itself
+  // 3) They answered the category menu with a number ("2")
+  if (state?.awaiting === "category" && /^\s*\d{1,2}\s*[.)]?\s*$/.test(text)) {
+    const name = state.options?.[parseInt(text, 10) - 1];
+    if (name) {
+      const group = items.filter((i) => categoryOf(i) === name);
+      if (group.length) return categoryReply(phone, group, name);
+    }
+  }
 
-  const reply = await getReply(phone, text);
-  if (reply) await sendReplies(phone, msg.id, reply);
+  // 4) A category or subcategory named in the message ("jeans", "all shirts")
+  const wantsAll = ALL_WORD.test(text);
+  const bySub = items.filter((i) => i.s && t.includes(i.s.phrase));
+  const byCat = items.filter((i) => i.c && t.includes(i.c.phrase));
+  const group = bySub.length ? bySub : byCat;
+  if (group.length) {
+    const label = bySub.length ? group[0].subcategory : group[0].category;
+    return categoryReply(phone, group, label, { wantsAll, text });
+  }
+
+  // 5) "What do you sell?" -> category menu. "ALL" (after the menu, or "all products") -> everything.
+  const catalogIntent = CATALOG_INTENT.test(text);
+  if (wantsAll && (catalogIntent || state?.awaiting === "category")) {
+    return allProductsReply(phone, items, "Everything we have");
+  }
+  if (catalogIntent) {
+    return (
+      (await menuReply(phone, items, "Here's what we have:")) ||
+      allProductsReply(phone, items, "Everything we have")
+    );
+  }
+
+  // 6) Loose keyword search over product names
+  const tokens = words(text)
+    .map(stem)
+    .filter((w) => w.length >= 4 && !STOP.has(w));
+  if (tokens.length) {
+    const scored = items
+      .map((i) => ({
+        i,
+        score: i.n ? tokens.filter((w) => i.n.words.has(w)).length : 0,
+      }))
+      .filter((x) => x.score > 0);
+    if (scored.length) {
+      const best = Math.max(...scored.map((x) => x.score));
+      const top = scored.filter((x) => x.score === best).map((x) => x.i);
+      if (top.length === 1) return showProduct(phone, top[0].id, text);
+      await settle(phone);
+      return cardsReply(top, "Here's what we found:");
+    }
+  }
+
+  // 7) Generic ad / "more info" message with no product named: let them pick a category
+  if (INFO_INTENT.test(text)) {
+    return menuReply(
+      phone,
+      items,
+      "Hi! Which product are you asking about? Send its name, or pick a category:",
+    );
+  }
+
+  return null;
 }
 
-module.exports = { handleInboundMessage, getReply };
+module.exports = { productReply };
