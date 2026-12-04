@@ -61,7 +61,7 @@ const answers = [
   {
     name: "payment",
     keywords: [
-      "pay",
+      "nalipa wapi",
       "payment",
       "mpesa",
       "m pesa",
