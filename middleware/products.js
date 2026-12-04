@@ -9,6 +9,7 @@ const productUrl = (p) => (SITE ? `${SITE}/product/${p.slug}` : ""); // <-- adju
 
 const CATALOG_TTL_MS = 5 * 60 * 1000; // product list (names/categories) refreshed every 5 min
 const CONTEXT_TTL_MS = 30 * 60 * 1000; // remember the product a customer is looking at for 30 min
+const MAX_COLOR_PHOTOS = 6; // max color photos sent when someone opens a product
 const CARD_LIMIT = 4; // how many product cards (photo + price + sizes) to send for a category
 
 const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
@@ -240,14 +241,37 @@ function detailsReply(p) {
   }
 
   const first = p.variants.find((v) => inStockSizes(v).length);
-  const example = `${inStockSizes(first)[0]} ${first.color}`;
-
-  const text =
-    `${priceLine(p)}\n\n*Colors:* ${colors.join(", ")}\n*Sizes:* ${sizes.join(", ")}\n\n` +
-    `Reply with a size and color to check stock, e.g. "${example}".` +
+  const hint =
+    `Reply with a size and color to check stock, e.g. "${inStockSizes(first)[0]} ${first.color}".` +
     (link ? `\n\nOrder: ${link}` : "");
 
-  return [withPhoto(text, imageFor(p))];
+  // Only colors that still have stock, and that have a photo
+  const inStock = p.variants.filter((v) => inStockSizes(v).length);
+  const withPhoto_ = inStock.filter((v) => v.image).slice(0, MAX_COLOR_PHOTOS);
+
+  // One photo (or none): a single message with everything in it
+  if (withPhoto_.length <= 1) {
+    const text = `${priceLine(p)}\n\n*Colors:* ${colors.join(", ")}\n*Sizes:* ${sizes.join(", ")}\n\n${hint}`;
+    return [withPhoto(text, withPhoto_[0]?.image || imageFor(p))];
+  }
+
+  // Several colors: one photo per available color, each captioned with its own sizes
+  const price =
+    formatKES(p.price) +
+    (p.originalPrice > p.price ? ` (was ${formatKES(p.originalPrice)})` : "");
+  const photos = withPhoto_.map((v) => ({
+    text: `*${p.name}*${p.brand ? ` (${p.brand})` : ""} - ${v.color}\n${price}\n*Sizes:* ${inStockSizes(v).join(", ")}`,
+    mediaUrl: v.image,
+  }));
+
+  // Colors without a photo (or beyond the cap) are listed in the closing message
+  const shown = new Set(withPhoto_.map((v) => v.color));
+  const others = inStock.filter((v) => !shown.has(v.color));
+  const othersText = others.length
+    ? `Also available: ${others.map((v) => `${v.color} (${inStockSizes(v).join(", ")})`).join("; ")}\n\n`
+    : "";
+
+  return [...photos, `${othersText}${hint}`];
 }
 
 function parseWants(p, text) {
