@@ -1,5 +1,5 @@
 const { sendMessage } = require("./sendWhatsapp");
-const { toE164Kenya } = require("./orderNotifications");
+const { toE164Kenya } = require("./orderNotification");
 const { matchAnswer, SUPPORT } = require("./answers");
 const { productReply } = require("./products");
 const Order = require("../models/order");
