@@ -1,5 +1,4 @@
 const crypto = require("node:crypto");
-const { handleInboundMessage } = require("./chatbot");
 
 // Reawap-Signature looks like: t=1796109903,v1=5257a8...
 // v1 = HMAC-SHA256 (hex) of `${t}.${rawBody}` with your webhook signing secret.
@@ -66,7 +65,15 @@ async function reawapWebhook(req, res) {
     event.data?.direction === "inbound"
   ) {
     try {
-      await handleInboundMessage(event.data);
+      // Required here, not at the top of the file, so a circular require can never hand us a half-loaded module
+      const chatbot = require("./chatbot");
+      if (typeof chatbot.handleInboundMessage !== "function") {
+        throw new Error(
+          `chatbot.js exports [${Object.keys(chatbot).join(", ")}] but not handleInboundMessage. ` +
+            "Is the deployed chatbot.js the latest version?",
+        );
+      }
+      await chatbot.handleInboundMessage(event.data);
     } catch (err) {
       // Always answer 2xx below: if a bug made every event fail, Reawap would switch the webhook off
       console.error(

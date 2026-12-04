@@ -142,7 +142,7 @@ const answers = [
   },
   {
     name: "thanks",
-    keywords: ["thanks", "thank you", "asante", "shukran"],
+    keywords: ["thanks", "thank you", "asante", "shukran", "sawa"],
     answer: "You're welcome! Anything else, just text us.",
   },
   {

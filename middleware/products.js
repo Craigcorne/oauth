@@ -1,34 +1,39 @@
 const mongoose = require("mongoose");
 const Product = require("../models/product"); // <-- adjust to your Product model path
 
-const SITE = (process.env.SITE_URL || "").replace(/\/$/, "");
+const SITE = (process.env.SITE_URL || "https://www.ninetyone.co.ke").replace(
+  /\/$/,
+  "",
+);
 const productUrl = (p) => (SITE ? `${SITE}/product/${p.slug}` : ""); // <-- adjust to your product page route
 
 const CATALOG_TTL_MS = 5 * 60 * 1000; // product list (names/categories) refreshed every 5 min
 const CONTEXT_TTL_MS = 30 * 60 * 1000; // remember the product a customer is looking at for 30 min
-const LIST_LIMIT = 5;
+const CARD_LIMIT = 4; // how many product cards (photo + price + sizes) to send for a category
 
 const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
 
-// ── Which product is each customer looking at? ──────────────────────────────
+// ── What is each customer doing right now? ──────────────────────────────────
 // Stored in MongoDB (not in memory) because serverless instances don't share memory:
-// the customer's "L" must still work if a different instance handles it.
+// the customer's "L" or "2" must still work if a different instance handles it.
 const ChatContext =
   mongoose.models.ChatContext ||
   mongoose.model(
     "ChatContext",
     new mongoose.Schema({
       phone: { type: String, unique: true, index: true },
-      productId: String,
+      productId: String, // the product they're looking at (for "L", "black"...)
+      awaiting: String, // "category" while we wait for them to pick from the category menu
+      options: [String], // the categories we offered, in order
       updatedAt: { type: Date, default: Date.now, expires: 1800 }, // MongoDB auto-deletes after 30 min
     }),
   );
 
-async function remember(phone, productId) {
+async function saveState(phone, fields) {
   try {
     await ChatContext.updateOne(
       { phone },
-      { $set: { productId, updatedAt: new Date() } },
+      { $set: { ...fields, updatedAt: new Date() } },
       { upsert: true },
     );
   } catch (err) {
@@ -36,11 +41,17 @@ async function remember(phone, productId) {
   }
 }
 
-async function recall(phone) {
+const remember = (phone, productId) =>
+  saveState(phone, { productId, awaiting: null, options: [] });
+const settle = (phone) => saveState(phone, { awaiting: null, options: [] });
+const askCategory = (phone, options) =>
+  saveState(phone, { productId: null, awaiting: "category", options });
+
+async function getState(phone) {
   try {
     const doc = await ChatContext.findOne({ phone }).lean();
     if (doc && Date.now() - new Date(doc.updatedAt).getTime() < CONTEXT_TTL_MS)
-      return doc.productId;
+      return doc;
   } catch (err) {
     console.error("[products] could not read context:", err.message);
   }
@@ -107,6 +118,12 @@ const STOP = new Set([
 // Ad "click to chat" messages and similar generic info requests
 const INFO_INTENT =
   /\b(more info|info on|information on|more details|this product|this item|this one|interested in)\b/i;
+
+// "What do you sell?" / "send me your catalog"
+const CATALOG_INTENT =
+  /\b(catalog|catalogue|products|collection|collections|what do you (sell|have)|what you (sell|have)|bidhaa|menu|browse)\b/i;
+// "all", used on its own after the category menu, or with a catalog request ("all products")
+const ALL_WORD = /\b(all|everything|yote)\b/i;
 
 // ── Catalog (names + categories, cached per instance) ───────────────────────
 let catalog = { at: 0, items: [] };
@@ -328,13 +345,52 @@ function availabilityReply(p, { size, color }) {
   return [withPhoto(text, photoColor && imageFor(p, photoColor))];
 }
 
-function listReply(items, heading) {
-  const top = [...items].sort((a, b) => b.sold - a.sold).slice(0, LIST_LIMIT);
-  const lines = top.map((i) => `- ${i.name} ${formatKES(i.price)}`);
-  return [
-    `*${heading}*\n${lines.join("\n")}\n\nReply with a product name for sizes, colors and photos.` +
-      (SITE ? `\nBrowse: ${SITE}` : ""),
-  ];
+// One product as a card: price, sizes and colors that are actually in stock
+function cardText(p) {
+  const { colors, sizes } = stockSummary(p);
+  const link = productUrl(p);
+  if (!colors.length) return `${priceLine(p)}\nOut of stock right now.`;
+  return (
+    `${priceLine(p)}\n*Sizes:* ${sizes.join(", ")}\n*Colors:* ${colors.join(", ")}` +
+    (link ? `\n${link}` : "")
+  );
+}
+
+// A category / search with several matches: send each product as its own photo card
+async function cardsReply(items, heading) {
+  const candidates = [...items]
+    .sort((a, b) => b.sold - a.sold)
+    .slice(0, CARD_LIMIT * 2);
+  const loaded = (
+    await Promise.all(candidates.map((i) => loadProduct(i.id)))
+  ).filter(Boolean);
+
+  // Products with stock first, best sellers first within each group
+  const hasStock = (p) => stockSummary(p).colors.length > 0;
+  const products = loaded
+    .map((p, idx) => ({ p, idx }))
+    .sort((a, b) => hasStock(b.p) - hasStock(a.p) || a.idx - b.idx)
+    .slice(0, CARD_LIMIT)
+    .map((x) => x.p);
+
+  if (!products.length) return null;
+
+  const cards = products.map((p) => ({
+    text: cardText(p),
+    mediaUrl: imageFor(p),
+  }));
+
+  // Closing hint on the last card: how to check a specific size
+  const lead = products.find(hasStock);
+  let hint = "";
+  if (lead) {
+    const v = lead.variants.find((x) => inStockSizes(x).length);
+    hint = `\n\nReply with a product name and your size to check stock, e.g. "${lead.name} ${inStockSizes(v)[0]}".`;
+  }
+  if (items.length > products.length && SITE) hint += `\nSee all: ${SITE}`;
+  cards[cards.length - 1].text += hint;
+
+  return [`*${heading}*`, ...cards.map((c) => withPhoto(c.text, c.mediaUrl))];
 }
 
 async function showProduct(phone, id, text) {
@@ -347,15 +403,117 @@ async function showProduct(phone, id, text) {
     : detailsReply(p);
 }
 
+const categoryOf = (i) => i.category || i.subcategory;
+
+// "Pick a category" menu. The customer can answer with a number, a name, or ALL.
+async function menuReply(phone, items, intro) {
+  const map = new Map();
+  for (const i of items) {
+    const c = categoryOf(i);
+    if (!c) continue;
+    const e = map.get(c) || { name: c, count: 0, sold: 0 };
+    e.count += 1;
+    e.sold += i.sold;
+    map.set(c, e);
+  }
+  const cats = [...map.values()].sort((a, b) => b.sold - a.sold).slice(0, 10);
+  if (!cats.length) return null;
+
+  await askCategory(
+    phone,
+    cats.map((c) => c.name),
+  );
+  const lines = cats.map((c, n) => `${n + 1}. ${c.name} (${c.count})`);
+  return [
+    `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name, or *ALL* to see every product.` +
+      (SITE ? `\nBrowse: ${SITE}` : ""),
+  ];
+}
+
+// "ALL": every product in stock as a compact list (name, price, sizes), grouped by category.
+// Split into several messages if it's long. Photos stay on request (reply with a product name).
+async function allProductsReply(phone, items, heading) {
+  await settle(phone);
+
+  const ids = new Set(items.map((i) => i.id));
+  const docs = await Product.find({ isActive: true })
+    .select("name basePrice sold category.name subcategory.name variants.sizes")
+    .lean();
+
+  const rows = docs
+    .filter((d) => ids.has(String(d._id)))
+    .map((d) => {
+      const sizes = new Set();
+      for (const v of d.variants || []) {
+        for (const s of v.sizes || [])
+          if (Number(s.stock) > 0) sizes.add(String(s.size).toUpperCase());
+      }
+      return {
+        name: d.name,
+        price: d.basePrice,
+        sold: d.sold || 0,
+        cat: d.category?.name || d.subcategory?.name || "Other",
+        sizes: sortSizes([...sizes]),
+      };
+    })
+    .filter((r) => r.sizes.length) // in stock only
+    .sort((a, b) => b.sold - a.sold);
+
+  if (!rows.length) return null;
+
+  const groups = new Map();
+  for (const r of rows) {
+    if (!groups.has(r.cat)) groups.set(r.cat, []);
+    groups.get(r.cat).push(r);
+  }
+
+  // WhatsApp allows 4,096 characters per message; stay well under
+  const chunks = [];
+  let cur = `*${heading}* (${rows.length} in stock)`;
+  const push = (line) => {
+    if (cur && (cur + "\n" + line).length > 3500) {
+      chunks.push(cur);
+      cur = "";
+    }
+    cur = cur ? `${cur}\n${line}` : line;
+  };
+
+  for (const [cat, list] of groups) {
+    push(`\n*${cat}*`);
+    list.forEach((r) =>
+      push(`- ${r.name} - ${formatKES(r.price)} (${r.sizes.join(", ")})`),
+    );
+  }
+  cur +=
+    `\n\nReply with a product name to get its photo, sizes and colors.` +
+    (SITE ? `\nBrowse: ${SITE}` : "");
+  chunks.push(cur.trim());
+  return chunks;
+}
+
+// A category (or search) with one or more products
+async function categoryReply(
+  phone,
+  group,
+  label,
+  { wantsAll = false, text = "" } = {},
+) {
+  if (group.length === 1) return showProduct(phone, group[0].id, text);
+  if (wantsAll) return allProductsReply(phone, group, `All ${label}`);
+  await settle(phone);
+  return cardsReply(group, `Here's what we have in ${label}:`);
+}
+
 /**
- * Handles ads ("more info on this product"), product names, categories
- * ("jeans", "cargo shirts") and size/color follow-ups.
+ * Handles ads ("more info on this product"), "what do you sell?" (category menu),
+ * "ALL", product names, categories ("jeans") and size/color follow-ups.
  * Returns an array of reply items (string, or { text, mediaUrl }), or null
  * if the message isn't about products.
  */
 async function productReply(phone, text) {
   const items = await getCatalog();
   const t = ` ${words(text).map(stem).join(" ")} `;
+  const state = await getState(phone);
 
   // 1) A product named in the message (longest name wins)
   const named = items
@@ -364,29 +522,49 @@ async function productReply(phone, text) {
   if (named) return showProduct(phone, named.id, text);
 
   // 2) Follow-up about the product they were just looking at ("L", "black", "XL light blue")
-  const ctxId = await recall(phone);
-  if (ctxId) {
-    const p = await loadProduct(ctxId);
+  if (state?.productId) {
+    const p = await loadProduct(state.productId);
     if (p) {
       const wants = parseWants(p, text);
       if (wants.size || wants.color) {
-        await remember(phone, ctxId); // keep the 30 minutes rolling
+        await remember(phone, state.productId); // keep the 30 minutes rolling
         return availabilityReply(p, wants);
       }
     }
   }
 
-  // 3) A category or subcategory ("jeans", "shirts")
+  // 3) They answered the category menu with a number ("2")
+  if (state?.awaiting === "category" && /^\s*\d{1,2}\s*[.)]?\s*$/.test(text)) {
+    const name = state.options?.[parseInt(text, 10) - 1];
+    if (name) {
+      const group = items.filter((i) => categoryOf(i) === name);
+      if (group.length) return categoryReply(phone, group, name);
+    }
+  }
+
+  // 4) A category or subcategory named in the message ("jeans", "all shirts")
+  const wantsAll = ALL_WORD.test(text);
   const bySub = items.filter((i) => i.s && t.includes(i.s.phrase));
   const byCat = items.filter((i) => i.c && t.includes(i.c.phrase));
   const group = bySub.length ? bySub : byCat;
-  if (group.length === 1) return showProduct(phone, group[0].id, text);
-  if (group.length > 1) {
+  if (group.length) {
     const label = bySub.length ? group[0].subcategory : group[0].category;
-    return listReply(group, `Here's what we have in ${label}:`);
+    return categoryReply(phone, group, label, { wantsAll, text });
   }
 
-  // 4) Loose keyword search over product names
+  // 5) "What do you sell?" -> category menu. "ALL" (after the menu, or "all products") -> everything.
+  const catalogIntent = CATALOG_INTENT.test(text);
+  if (wantsAll && (catalogIntent || state?.awaiting === "category")) {
+    return allProductsReply(phone, items, "Everything we have");
+  }
+  if (catalogIntent) {
+    return (
+      (await menuReply(phone, items, "Here's what we have:")) ||
+      allProductsReply(phone, items, "Everything we have")
+    );
+  }
+
+  // 6) Loose keyword search over product names
   const tokens = words(text)
     .map(stem)
     .filter((w) => w.length >= 4 && !STOP.has(w));
@@ -401,19 +579,18 @@ async function productReply(phone, text) {
       const best = Math.max(...scored.map((x) => x.score));
       const top = scored.filter((x) => x.score === best).map((x) => x.i);
       if (top.length === 1) return showProduct(phone, top[0].id, text);
-      return listReply(top, "Here's what we found:");
+      await settle(phone);
+      return cardsReply(top, "Here's what we found:");
     }
   }
 
-  // 5) Generic ad / "more info" message with no product named: ask which one
+  // 7) Generic ad / "more info" message with no product named: let them pick a category
   if (INFO_INTENT.test(text)) {
-    const cats = [
-      ...new Set(items.map((i) => i.category || i.subcategory).filter(Boolean)),
-    ].slice(0, 6);
-    return [
-      `Hi! Which product are you asking about? Send its name${cats.length ? `, or a category like ${cats.join(", ")}` : ""}.` +
-        (SITE ? `\nBrowse: ${SITE}` : ""),
-    ];
+    return menuReply(
+      phone,
+      items,
+      "Hi! Which product are you asking about? Send its name, or pick a category:",
+    );
   }
 
   return null;
