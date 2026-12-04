@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Product = require("../models/product"); // <-- adjust to your Product model path
 
 const SITE = (process.env.SITE_URL || "").replace(/\/$/, "");
@@ -8,6 +9,43 @@ const CONTEXT_TTL_MS = 30 * 60 * 1000; // remember the product a customer is loo
 const LIST_LIMIT = 5;
 
 const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
+
+// ── Which product is each customer looking at? ──────────────────────────────
+// Stored in MongoDB (not in memory) because serverless instances don't share memory:
+// the customer's "L" must still work if a different instance handles it.
+const ChatContext =
+  mongoose.models.ChatContext ||
+  mongoose.model(
+    "ChatContext",
+    new mongoose.Schema({
+      phone: { type: String, unique: true, index: true },
+      productId: String,
+      updatedAt: { type: Date, default: Date.now, expires: 1800 }, // MongoDB auto-deletes after 30 min
+    }),
+  );
+
+async function remember(phone, productId) {
+  try {
+    await ChatContext.updateOne(
+      { phone },
+      { $set: { productId, updatedAt: new Date() } },
+      { upsert: true },
+    );
+  } catch (err) {
+    console.error("[products] could not save context:", err.message);
+  }
+}
+
+async function recall(phone) {
+  try {
+    const doc = await ChatContext.findOne({ phone }).lean();
+    if (doc && Date.now() - new Date(doc.updatedAt).getTime() < CONTEXT_TTL_MS)
+      return doc.productId;
+  } catch (err) {
+    console.error("[products] could not read context:", err.message);
+  }
+  return null;
+}
 
 // ── Text helpers ────────────────────────────────────────────────────────────
 const words = (s) =>
@@ -66,11 +104,11 @@ const STOP = new Set([
   "information",
 ]);
 
-// Ad "click to message" texts and similar generic info requests
+// Ad "click to chat" messages and similar generic info requests
 const INFO_INTENT =
   /\b(more info|info on|information on|more details|this product|this item|this one|interested in)\b/i;
 
-// ── Catalog (names + categories, cached) ────────────────────────────────────
+// ── Catalog (names + categories, cached per instance) ───────────────────────
 let catalog = { at: 0, items: [] };
 
 async function getCatalog() {
@@ -144,31 +182,34 @@ const sizeRank = (s) => {
 const sortSizes = (arr) => [...arr].sort((a, b) => sizeRank(a) - sizeRank(b));
 
 const stockOf = (v, size) => v.sizes.find((s) => s.size === size)?.stock || 0;
+const inStockSizes = (v) =>
+  sortSizes(v.sizes.filter((s) => s.stock > 0).map((s) => s.size));
 
 function stockSummary(p) {
   const colors = [];
   const sizes = [];
   for (const v of p.variants) {
-    const avail = v.sizes.filter((s) => s.stock > 0);
+    const avail = inStockSizes(v);
     if (!avail.length) continue;
     colors.push(v.color);
-    avail.forEach((s) => sizes.includes(s.size) || sizes.push(s.size));
+    avail.forEach((s) => sizes.includes(s) || sizes.push(s));
   }
   return { colors, sizes: sortSizes(sizes) };
 }
 
+// A product photo to send. With a color, only that color's own photo is used.
 function imageFor(p, color) {
-  const byColor = color && p.variants.find((v) => v.color === color && v.image);
-  if (byColor) return byColor.image;
-  const inStock = p.variants.find(
-    (v) => v.image && v.sizes.some((s) => s.stock > 0),
-  );
+  if (color) return p.variants.find((v) => v.color === color)?.image || null;
+  const inStock = p.variants.find((v) => v.image && inStockSizes(v).length);
   return (inStock || p.variants.find((v) => v.image))?.image || null;
 }
 
 const priceLine = (p) =>
-  `${p.name}${p.brand ? ` (${p.brand})` : ""} - ${formatKES(p.price)}` +
+  `*${p.name}*${p.brand ? ` (${p.brand})` : ""} - ${formatKES(p.price)}` +
   (p.originalPrice > p.price ? ` (was ${formatKES(p.originalPrice)})` : "");
+
+// A reply item is a string, or { text, mediaUrl } for a photo with a caption
+const withPhoto = (text, mediaUrl) => (mediaUrl ? { text, mediaUrl } : text);
 
 // ── Replies ─────────────────────────────────────────────────────────────────
 function detailsReply(p) {
@@ -181,14 +222,15 @@ function detailsReply(p) {
     ];
   }
 
-  const texts = [
-    `${priceLine(p)}\nColors: ${colors.join(", ")}\nSizes: ${sizes.join(", ")}\n` +
-      `Reply with a size and color to check stock, e.g. "${sizes[0]} ${colors[0]}".` +
-      (link ? `\nOrder: ${link}` : ""),
-  ];
-  const img = imageFor(p);
-  if (img) texts.push(`Photo: ${img}`);
-  return texts;
+  const first = p.variants.find((v) => inStockSizes(v).length);
+  const example = `${inStockSizes(first)[0]} ${first.color}`;
+
+  const text =
+    `${priceLine(p)}\n\n*Colors:* ${colors.join(", ")}\n*Sizes:* ${sizes.join(", ")}\n\n` +
+    `Reply with a size and color to check stock, e.g. "${example}".` +
+    (link ? `\n\nOrder: ${link}` : "");
+
+  return [withPhoto(text, imageFor(p))];
 }
 
 function parseWants(p, text) {
@@ -233,24 +275,22 @@ function parseWants(p, text) {
 
 function availabilityReply(p, { size, color }) {
   const link = productUrl(p);
-  const order = link ? `\nOrder: ${link}` : "";
-  const { sizes: allSizes } = stockSummary(p);
+  const order = link ? `\n\nOrder: ${link}` : "";
+  const { sizes: allSizes, colors: allColors } = stockSummary(p);
   const colorV = color && p.variants.find((v) => v.color === color);
   let text;
-  let showImageFor = null;
+  let photoColor = null;
 
   if (size && color) {
     const stock = stockOf(colorV, size);
     if (stock > 0) {
-      text = `Yes! ${p.name} in ${color}, size ${size} is in stock${stock <= 3 ? ` (only ${stock} left)` : ""}. ${formatKES(p.price)}.${order}`;
-      showImageFor = color;
+      text = `Yes! *${p.name}* in ${color}, size ${size} is in stock${stock <= 3 ? ` (only ${stock} left)` : ""}. ${formatKES(p.price)}.${order}`;
+      photoColor = color;
     } else {
       const otherColors = p.variants
         .filter((v) => stockOf(v, size) > 0)
         .map((v) => v.color);
-      const otherSizes = sortSizes(
-        colorV.sizes.filter((s) => s.stock > 0).map((s) => s.size),
-      );
+      const otherSizes = inStockSizes(colorV);
       text =
         `Sorry, ${color} in size ${size} is out of stock.` +
         (otherColors.length
@@ -266,54 +306,41 @@ function availabilityReply(p, { size, color }) {
       .filter((v) => stockOf(v, size) > 0)
       .map((v) => v.color);
     text = colors.length
-      ? `${p.name} in size ${size} is available in: ${colors.join(", ")}. Reply with a color to confirm.${order}`
+      ? `*${p.name}* in size ${size} is available in: ${colors.join(", ")}. Reply with a color to confirm.${order}`
       : `Sorry, size ${size} is out of stock.` +
         (allSizes.length ? ` Available sizes: ${allSizes.join(", ")}.` : "") +
         order;
   } else {
-    const sizes = sortSizes(
-      colorV.sizes.filter((s) => s.stock > 0).map((s) => s.size),
-    );
+    const sizes = inStockSizes(colorV);
     if (sizes.length) {
-      text = `${p.name} in ${color} is available in sizes: ${sizes.join(", ")}. Reply with your size.${order}`;
-      showImageFor = color;
+      text = `*${p.name}* in ${color} is available in sizes: ${sizes.join(", ")}. Reply with your size.${order}`;
+      photoColor = color;
     } else {
-      const { colors } = stockSummary(p);
       text =
         `Sorry, ${color} is out of stock.` +
-        (colors.length ? ` Available colors: ${colors.join(", ")}.` : "") +
+        (allColors.length
+          ? ` Available colors: ${allColors.join(", ")}.`
+          : "") +
         order;
     }
   }
 
-  const texts = [text];
-  if (showImageFor) {
-    const img = imageFor(p, showImageFor);
-    if (img) texts.push(`Photo: ${img}`);
-  }
-  return texts;
+  return [withPhoto(text, photoColor && imageFor(p, photoColor))];
 }
 
 function listReply(items, heading) {
   const top = [...items].sort((a, b) => b.sold - a.sold).slice(0, LIST_LIMIT);
   const lines = top.map((i) => `- ${i.name} ${formatKES(i.price)}`);
   return [
-    `${heading}\n${lines.join("\n")}\nReply with a product name for sizes, colors and photos.` +
+    `*${heading}*\n${lines.join("\n")}\n\nReply with a product name for sizes, colors and photos.` +
       (SITE ? `\nBrowse: ${SITE}` : ""),
   ];
-}
-
-// ── Per-customer memory of the product they're looking at ───────────────────
-const context = new Map();
-function remember(phone, id) {
-  context.set(phone, { id, at: Date.now() });
-  if (context.size > 500) context.delete(context.keys().next().value);
 }
 
 async function showProduct(phone, id, text) {
   const p = await loadProduct(id);
   if (!p) return null;
-  remember(phone, id);
+  await remember(phone, id);
   const wants = parseWants(p, text);
   return wants.size || wants.color
     ? availabilityReply(p, wants)
@@ -323,7 +350,8 @@ async function showProduct(phone, id, text) {
 /**
  * Handles ads ("more info on this product"), product names, categories
  * ("jeans", "cargo shirts") and size/color follow-ups.
- * Returns an array of SMS texts, or null if the message isn't about products.
+ * Returns an array of reply items (string, or { text, mediaUrl }), or null
+ * if the message isn't about products.
  */
 async function productReply(phone, text) {
   const items = await getCatalog();
@@ -336,13 +364,13 @@ async function productReply(phone, text) {
   if (named) return showProduct(phone, named.id, text);
 
   // 2) Follow-up about the product they were just looking at ("L", "black", "XL light blue")
-  const ctx = context.get(phone);
-  if (ctx && Date.now() - ctx.at < CONTEXT_TTL_MS) {
-    const p = await loadProduct(ctx.id);
+  const ctxId = await recall(phone);
+  if (ctxId) {
+    const p = await loadProduct(ctxId);
     if (p) {
       const wants = parseWants(p, text);
       if (wants.size || wants.color) {
-        ctx.at = Date.now();
+        await remember(phone, ctxId); // keep the 30 minutes rolling
         return availabilityReply(p, wants);
       }
     }
@@ -384,7 +412,7 @@ async function productReply(phone, text) {
     ].slice(0, 6);
     return [
       `Hi! Which product are you asking about? Send its name${cats.length ? `, or a category like ${cats.join(", ")}` : ""}.` +
-        (SITE ? ` Browse: ${SITE}` : ""),
+        (SITE ? `\nBrowse: ${SITE}` : ""),
     ];
   }
 

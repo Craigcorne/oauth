@@ -1,9 +1,8 @@
 const { sendMessage } = require("./sendWhatsapp");
-const { toE164Kenya } = require("./orderNotification");
-const { answers, matchAnswer, SUPPORT } = require("./answers");
+const { toE164Kenya } = require("./orderNotifications");
+const { matchAnswer, SUPPORT } = require("./answers");
 const { productReply } = require("./products");
 const Order = require("../models/order");
-const POLL_MS = 5000;
 const SITE = (process.env.SITE_URL || "www.ninetyone.co.ke").replace(/\/$/, "");
 
 const ORDER_NO = /\bORD-[A-F0-9]{8}\b/i;
@@ -22,8 +21,8 @@ const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
 
 function orderReply(order) {
   const what = STATUS_TEXT[order.status] || `status: ${order.status}`;
-  const link = SITE ? ` Track: ${SITE}/track/${order.orderNo}` : "";
-  return `Order ${order.orderNo} ${what}. Total ${formatKES(order.totalPrice)}.${link}`;
+  const link = SITE ? `\nTrack: ${SITE}/track/${order.orderNo}` : "";
+  return `Order *${order.orderNo}* ${what}. Total ${formatKES(order.totalPrice)}.${link}`;
 }
 
 // Only reveal an order to the phone number that placed it
@@ -41,7 +40,7 @@ async function findLatestOrderByPhone(phone) {
     .lean();
 }
 
-/** Decide what to reply to one customer message. */
+/** Decide what to reply to one customer message. Returns a string or an array of reply items. */
 async function getReply(phone, text) {
   // 1) They sent an order number
   const match = text.match(ORDER_NO);
@@ -51,7 +50,7 @@ async function getReply(phone, text) {
     if (!order)
       return `We couldn't find order ${orderNo}. Please check the number or call ${SUPPORT}.`;
     if (!ownedBy(order, phone)) {
-      return `That order isn't linked to this number. Please text from the phone used for the order, or call ${SUPPORT}.`;
+      return `That order isn't linked to this number. Please message from the phone used for the order, or call ${SUPPORT}.`;
     }
     return orderReply(order);
   }
@@ -79,78 +78,72 @@ async function getReply(phone, text) {
   );
 }
 
+// Reply ids can contain only letters, numbers, dots, dashes, colons, underscores
 const safeKey = (s) =>
   String(s)
-    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/[^A-Za-z0-9._:-]/g, "_")
     .slice(0, 100);
 
-let since = new Date().toISOString();
-const seen = new Set();
-let running = false;
+// A reply item is a string, or { text, mediaUrl } (a photo with a caption)
+async function sendReplies(phone, msgId, reply) {
+  const items = [].concat(reply);
 
-async function handleInbound(msg) {
-  const id = msg.id || `${msg.from}-${msg.createdAt}`;
-  if (seen.has(id)) return;
-  seen.add(id);
-  if (seen.size > 1000) seen.delete(seen.values().next().value);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const text = typeof item === "string" ? item : item.text;
+    const idempotencyKey = safeKey(`reply-${msgId}-${i}`); // a retry never double-replies
 
-  const phone = toE164Kenya(msg.from);
-  if (!phone || !msg.text) return;
-  if (/^\s*(stop|unsubscribe)\s*$/i.test(msg.text)) return; // respect opt-outs
-
-  const reply = await getReply(phone, msg.text);
-  if (!reply) return;
-
-  // A reply can be one text or several (e.g. details, then the photo link)
-  const texts = [].concat(reply);
-  for (let i = 0; i < texts.length; i++) {
-    await sendMessage({
-      to: phone,
-      text: texts[i],
-      idempotencyKey: safeKey(`reply-${id}-${i}`), // a retry never double-replies
-    });
-  }
-}
-
-async function poll() {
-  if (running) return; // don't overlap runs
-  running = true;
-  try {
-    const url = `https://reawap.com/api/v1/messages?direction=inbound&since=${encodeURIComponent(since)}&limit=100`;
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${process.env.REAWAP_API_KEY}` },
-    });
-    if (!res.ok) throw new Error(`Poll failed: HTTP ${res.status}`);
-    const { data } = await res.json();
-
-    for (const msg of data.reverse()) {
-      // oldest first
-      try {
-        await handleInbound(msg);
-      } catch (err) {
-        console.error("[chatbot] failed to handle message:", err.message);
+    try {
+      if (item.mediaUrl) {
+        await sendMessage({
+          to: phone,
+          type: "image",
+          mediaUrl: item.mediaUrl,
+          text,
+          idempotencyKey,
+        });
+      } else {
+        await sendMessage({ to: phone, text, idempotencyKey });
       }
-      since = msg.createdAt;
+    } catch (err) {
+      // The photo couldn't be downloaded: still send the details as plain text
+      if (item.mediaUrl && err.code === "media_unavailable") {
+        await sendMessage({ to: phone, text, idempotencyKey });
+      } else {
+        throw err;
+      }
     }
-  } catch (err) {
-    console.error("[chatbot] poll error:", err.message);
-  } finally {
-    running = false;
   }
 }
 
-function startChatbot() {
-  // Warn if any saved answer still has a placeholder
-  answers
-    .filter((a) => a.answer.includes("[EDIT"))
-    .forEach((a) =>
-      console.warn(
-        `[chatbot] answer "${a.name}" still has an [EDIT: ...] placeholder`,
-      ),
-    );
+/**
+ * Handle one inbound WhatsApp message (the `data` of a message.received webhook event).
+ */
+async function handleInboundMessage(msg) {
+  // msg.from is digits only, e.g. "254712345678"
+  const phone =
+    toE164Kenya(msg.from) ||
+    (msg.from ? `+${String(msg.from).replace(/\D/g, "")}` : null);
+  if (!phone) return;
 
-  console.log("[chatbot] polling for inbound messages...");
-  setInterval(poll, POLL_MS);
+  const text = (msg.text || "").trim();
+
+  // A photo, voice note, sticker... with no caption
+  if (!text) {
+    if (["image", "audio", "video", "document"].includes(msg.type)) {
+      await sendReplies(
+        phone,
+        msg.id,
+        `Thanks! I can only read text messages here. Type your question, or call us on ${SUPPORT}.`,
+      );
+    }
+    return;
+  }
+
+  if (/^\s*(stop|unsubscribe)\s*$/i.test(text)) return; // Reawap handles opt-outs itself
+
+  const reply = await getReply(phone, text);
+  if (reply) await sendReplies(phone, msg.id, reply);
 }
 
-module.exports = { startChatbot, getReply };
+module.exports = { handleInboundMessage, getReply };
