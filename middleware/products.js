@@ -11,6 +11,7 @@ const CATALOG_TTL_MS = 5 * 60 * 1000; // product list (names/categories) refresh
 const CONTEXT_TTL_MS = 30 * 60 * 1000; // remember the product a customer is looking at for 30 min
 const MAX_COLOR_PHOTOS = 6; // max color photos sent when someone opens a product
 const CARD_LIMIT = 4; // how many product cards (photo + price + sizes) to send for a category
+const MAX_CARD_COLOR_PHOTOS = 3; // max color photos per product in a category / search listing
 
 const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
 
@@ -230,6 +231,23 @@ const priceLine = (p) =>
 const withPhoto = (text, mediaUrl) => (mediaUrl ? { text, mediaUrl } : text);
 
 // ── Replies ─────────────────────────────────────────────────────────────────
+// In-stock colors that have their own photo. Black and white come first so the cap never drops them.
+function photoVariants(p, size) {
+  const rank = (v) =>
+    ({ black: 0, white: 1 })[v.color.trim().toLowerCase()] ?? 2;
+  return p.variants
+    .filter(
+      (v) => v.image && (size ? stockOf(v, size) > 0 : inStockSizes(v).length),
+    )
+    .sort((a, b) => rank(a) - rank(b));
+}
+
+const colorCaption = (p, v) =>
+  `*${p.name}*${p.brand ? ` (${p.brand})` : ""} - ${v.color}\n` +
+  formatKES(p.price) +
+  (p.originalPrice > p.price ? ` (was ${formatKES(p.originalPrice)})` : "") +
+  `\n*Sizes:* ${inStockSizes(v).join(", ")}`;
+
 function detailsReply(p) {
   const { colors, sizes } = stockSummary(p);
   const link = productUrl(p);
@@ -351,6 +369,19 @@ function availabilityReply(p, { size, color }) {
       : `Sorry, size ${size} is out of stock.` +
         (allSizes.length ? ` Available sizes: ${allSizes.join(", ")}.` : "") +
         order;
+
+    // One photo for each color available in this size
+    const photos = photoVariants(p, size).slice(0, MAX_COLOR_PHOTOS);
+    if (photos.length > 1) {
+      return [
+        ...photos.map((v) => ({
+          text: `*${p.name}* - ${v.color}, size ${size}`,
+          mediaUrl: v.image,
+        })),
+        text,
+      ];
+    }
+    if (photos.length === 1) return [withPhoto(text, photos[0].image)];
   } else {
     const sizes = inStockSizes(colorV);
     if (sizes.length) {
@@ -380,7 +411,7 @@ function cardText(p) {
   );
 }
 
-// A category / search with several matches: send each product as its own photo card
+// A category / search with several matches: one photo for each color of each product
 async function cardsReply(items, heading) {
   const candidates = [...items]
     .sort((a, b) => b.sold - a.sold)
@@ -399,10 +430,28 @@ async function cardsReply(items, heading) {
 
   if (!products.length) return null;
 
-  const cards = products.map((p) => ({
-    text: cardText(p),
-    mediaUrl: imageFor(p),
-  }));
+  const cards = products.flatMap((p) => {
+    const photos = photoVariants(p).slice(0, MAX_CARD_COLOR_PHOTOS);
+
+    // One color photo (or none): a single card, as before
+    if (photos.length <= 1) {
+      return [{ text: cardText(p), mediaUrl: photos[0]?.image || imageFor(p) }];
+    }
+
+    const perColor = photos.map((v) => ({
+      text: colorCaption(p, v),
+      mediaUrl: v.image,
+    }));
+
+    // Colors without a photo (or beyond the cap), then the link, go on the last photo
+    const shown = new Set(photos.map((v) => v.color));
+    const others = stockSummary(p).colors.filter((c) => !shown.has(c));
+    const last = perColor[perColor.length - 1];
+    if (others.length) last.text += `\nAlso available: ${others.join(", ")}`;
+    const link = productUrl(p);
+    if (link) last.text += `\n${link}`;
+    return perColor;
+  });
 
   // Closing hint on the last card: how to check a specific size
   const lead = products.find(hasStock);
