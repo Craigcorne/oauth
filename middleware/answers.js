@@ -34,7 +34,8 @@ const answers = [
       "located",
       "address",
       "directions",
-
+      "mko",
+      "iko",
       "mko wapi",
       "mnapatikana wapi",
     ],
