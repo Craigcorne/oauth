@@ -28,6 +28,7 @@ const answers = [
   {
     name: "location",
     keywords: [
+      "where",
       "where are you",
       "location",
       "located",
