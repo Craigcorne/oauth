@@ -557,7 +557,7 @@ async function menuReply(phone, items, intro) {
     phone,
     cats.map((c) => c.name),
   );
-  const lines = cats.map((c, n) => `${n + 1}. ${c.name} )`);
+  const lines = cats.map((c, n) => `${n + 1}. ${c.name} `);
   return [
     `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name (you can pick more than one, e.g. "1 and 2" or "jeans and shirts"), or *ALL* to see every product.` +
       (SITE ? `\nBrowse: ${SITE}` : "") +
