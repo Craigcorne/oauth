@@ -12,6 +12,7 @@ const CONTEXT_TTL_MS = 30 * 60 * 1000; // remember the product a customer is loo
 const MAX_COLOR_PHOTOS = 6; // max color photos sent when someone opens a product
 const CARD_LIMIT = 4; // how many product cards (photo + price + sizes) to send for a category
 const MAX_CARD_COLOR_PHOTOS = 3; // max color photos per product in a category / search listing
+const MAX_PICKS = 3; // max categories answered from one message ("1 and 2", "jeans and shirts")
 
 const formatKES = (n) => `KES ${Number(n || 0).toLocaleString("en-KE")}`;
 
@@ -411,11 +412,16 @@ function cardText(p) {
   );
 }
 
-// A category / search with several matches: one photo for each color of each product
-async function cardsReply(items, heading) {
+// A category / search with several matches: one photo for each color of each product.
+// `limit` = how many products to show; `hint` = whether to add the closing "how to check a size" line.
+async function cardsReply(
+  items,
+  heading,
+  { limit = CARD_LIMIT, hint: showHint = true } = {},
+) {
   const candidates = [...items]
     .sort((a, b) => b.sold - a.sold)
-    .slice(0, CARD_LIMIT * 2);
+    .slice(0, limit * 2);
   const loaded = (
     await Promise.all(candidates.map((i) => loadProduct(i.id)))
   ).filter(Boolean);
@@ -425,7 +431,7 @@ async function cardsReply(items, heading) {
   const products = loaded
     .map((p, idx) => ({ p, idx }))
     .sort((a, b) => hasStock(b.p) - hasStock(a.p) || a.idx - b.idx)
-    .slice(0, CARD_LIMIT)
+    .slice(0, limit)
     .map((x) => x.p);
 
   if (!products.length) return null;
@@ -454,14 +460,16 @@ async function cardsReply(items, heading) {
   });
 
   // Closing hint on the last card: how to check a specific size
-  const lead = products.find(hasStock);
-  let hint = "";
-  if (lead) {
-    const v = lead.variants.find((x) => inStockSizes(x).length);
-    hint = `\n\nReply with a product name and your size to check stock, e.g. "${lead.name} ${inStockSizes(v)[0]}".`;
+  if (showHint) {
+    const lead = products.find(hasStock);
+    let hint = "";
+    if (lead) {
+      const v = lead.variants.find((x) => inStockSizes(x).length);
+      hint = `\n\nReply with a product name and your size to check stock, e.g. "${lead.name} ${inStockSizes(v)[0]}".`;
+    }
+    if (items.length > products.length && SITE) hint += `\nSee all: ${SITE}`;
+    cards[cards.length - 1].text += hint;
   }
-  if (items.length > products.length && SITE) hint += `\nSee all: ${SITE}`;
-  cards[cards.length - 1].text += hint;
 
   return [`*${heading}*`, ...cards.map((c) => withPhoto(c.text, c.mediaUrl))];
 }
@@ -498,7 +506,7 @@ async function menuReply(phone, items, intro) {
   );
   const lines = cats.map((c, n) => `${n + 1}. ${c.name} (${c.count})`);
   return [
-    `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name, or *ALL* to see every product.` +
+    `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name (you can pick more than one, e.g. "1 and 2"), or *ALL* to see every product.` +
       (SITE ? `\nBrowse: ${SITE}` : ""),
   ];
 }
@@ -569,12 +577,70 @@ async function categoryReply(
   phone,
   group,
   label,
-  { wantsAll = false, text = "" } = {},
+  { wantsAll = false, text = "", limit, hint } = {},
 ) {
   if (group.length === 1) return showProduct(phone, group[0].id, text);
   if (wantsAll) return allProductsReply(phone, group, `All ${label}`);
   await settle(phone);
-  return cardsReply(group, `Here's what we have in ${label}:`);
+  return cardsReply(group, `Here's what we have in ${label}:`, { limit, hint });
+}
+
+// ── Multiple picks ("1 and 2", "1,2", "jeans and shirts") ───────────────────
+// "1 and 2", "1,2", "1 & 3", "1 na 2", "1 2", "2." -> [1, 2]
+function parsePicks(text) {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/\b(and|na)\b|[,&+]/g, " ")
+    .trim();
+  if (!/^\d{1,2}(?:\s+\d{1,2})*\s*[.)]?$/.test(cleaned)) return null;
+  return [...new Set(cleaned.match(/\d{1,2}/g).map(Number))];
+}
+
+// Every category/subcategory named in the message. "jeans and shirts" -> 2 groups.
+// The longest name wins, so "t shirts" doesn't also trigger "shirts".
+function matchedGroups(items, t) {
+  const collect = (key, pkey) => {
+    const m = new Map();
+    for (const i of items) {
+      if (!i[pkey] || !t.includes(i[pkey].phrase)) continue;
+      const g = m.get(i[key]) || {
+        name: i[key],
+        phrase: i[pkey].phrase,
+        items: [],
+      };
+      g.items.push(i);
+      m.set(i[key], g);
+    }
+    return [...m.values()];
+  };
+  let groups = collect("subcategory", "s");
+  if (!groups.length) groups = collect("category", "c");
+  return groups.filter(
+    (g) =>
+      !groups.some(
+        (o) => o !== g && o.phrase !== g.phrase && o.phrase.includes(g.phrase),
+      ),
+  );
+}
+
+// Answer several categories in one go, in order, sharing one closing hint
+async function multiReply(phone, picks, { wantsAll = false, text = "" } = {}) {
+  const limit =
+    picks.length > 1
+      ? Math.max(2, Math.floor(CARD_LIMIT / picks.length))
+      : CARD_LIMIT;
+  const out = [];
+  for (let n = 0; n < picks.length; n++) {
+    const { name, group } = picks[n];
+    const r = await categoryReply(phone, group, name, {
+      wantsAll,
+      text,
+      limit,
+      hint: n === picks.length - 1,
+    });
+    if (r) out.push(...[].concat(r));
+  }
+  return out.length ? out : null;
 }
 
 /**
@@ -606,23 +672,32 @@ async function productReply(phone, text) {
     }
   }
 
-  // 3) They answered the category menu with a number ("2")
-  if (state?.awaiting === "category" && /^\s*\d{1,2}\s*[.)]?\s*$/.test(text)) {
-    const name = state.options?.[parseInt(text, 10) - 1];
-    if (name) {
-      const group = items.filter((i) => categoryOf(i) === name);
-      if (group.length) return categoryReply(phone, group, name);
+  // 3) They answered the category menu with one or more numbers ("2", "1 and 2")
+  if (state?.awaiting === "category") {
+    const nums = parsePicks(text);
+    if (nums) {
+      const picks = nums
+        .slice(0, MAX_PICKS)
+        .map((n) => state.options?.[n - 1])
+        .filter(Boolean)
+        .map((name) => ({
+          name,
+          group: items.filter((i) => categoryOf(i) === name),
+        }))
+        .filter((p) => p.group.length);
+      if (picks.length) return multiReply(phone, picks);
     }
   }
 
-  // 4) A category or subcategory named in the message ("jeans", "all shirts")
+  // 4) One or more categories named in the message ("jeans", "jeans and shirts", "all shirts")
   const wantsAll = ALL_WORD.test(text);
-  const bySub = items.filter((i) => i.s && t.includes(i.s.phrase));
-  const byCat = items.filter((i) => i.c && t.includes(i.c.phrase));
-  const group = bySub.length ? bySub : byCat;
-  if (group.length) {
-    const label = bySub.length ? group[0].subcategory : group[0].category;
-    return categoryReply(phone, group, label, { wantsAll, text });
+  const groups = matchedGroups(items, t).slice(0, MAX_PICKS);
+  if (groups.length) {
+    return multiReply(
+      phone,
+      groups.map((g) => ({ name: g.name, group: g.items })),
+      { wantsAll, text },
+    );
   }
 
   // 5) "What do you sell?" -> category menu. "ALL" (after the menu, or "all products") -> everything.
