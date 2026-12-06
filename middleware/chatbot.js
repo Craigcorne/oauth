@@ -8,7 +8,7 @@ const SITE = (process.env.SITE_URL || "www.ninetyone.co.ke").replace(/\/$/, "");
 const ORDER_NO = /\bORD-[A-F0-9]{8}\b/i;
 const ORDER_WORD = /\b(order|oda|agizo|parcel|package)\b/i;
 const STATUS_WORD =
-  /\b(track|tracking|status|where|wapi|arrive|ready|late|yet|when)\b/i;
+  /\b(track|tracking|status|where|wapi|arrive|ready|late|yet|when|cancel)\b/i;
 
 const STATUS_TEXT = {
   Processing: "is being prepared",
@@ -40,7 +40,17 @@ async function findLatestOrderByPhone(phone) {
     .lean();
 }
 
-/** Decide what to reply to one customer message. Returns a string or an array of reply items. */
+/**
+ * Decide what to reply to one customer message. Returns a string or an array
+ * of reply items, or null for no reply (e.g. opted-out customer).
+ *
+ * Routing order:
+ *   1) order number            -> that order's status
+ *   2) order question          -> their latest order (or a not-found message)
+ *   3) saved FAQ answers       -> hours, location, delivery, payment, returns...
+ *   4) products.js             -> catalog, categories, sizes/colors, STOP/START,
+ *                                 greeting -> menu, fallback -> menu
+ */
 async function getReply(phone, text) {
   // 1) They sent an order number
   const match = text.match(ORDER_NO);
@@ -55,15 +65,24 @@ async function getReply(phone, text) {
     return orderReply(order);
   }
 
-  // 2) They're asking about an order without giving the number: use their latest
-  if (ORDER_WORD.test(text) && STATUS_WORD.test(text)) {
+  // 2) They're asking about an order: use their latest one
+  if (ORDER_WORD.test(text)) {
     const order = await findLatestOrderByPhone(phone);
-    return order
-      ? orderReply(order)
-      : `We couldn't find an order for this number. Send your order number like ORD-XXXXXXXX or call ${SUPPORT}.`;
+    if (order) return orderReply(order);
+    // No order on file — only answer as a status question if it looks like one;
+    // otherwise let the FAQ/product flow handle it ("how do I order?" etc.)
+    if (STATUS_WORD.test(text)) {
+      return `We couldn't find an order for this number. Send your order number like ORD-XXXXXXXX or call ${SUPPORT}.`;
+    }
   }
 
-  // 3) Products: ads, categories ("jeans"), sizes and colors
+  // 3) Saved answers. Exact business answers (hours, location, delivery...)
+  //    must win BEFORE the product menu's catch-all fallback.
+  const saved = matchAnswer(text);
+  if (saved) return saved;
+
+  // 4) Products: ads, categories ("jeans"), sizes and colors,
+  //    STOP/START opt-out, greetings -> menu, fallback -> menu
   try {
     const productAnswer = await productReply(phone, text);
     if (productAnswer) return productAnswer;
@@ -71,9 +90,8 @@ async function getReply(phone, text) {
     console.error("[chatbot] product lookup failed:", err.message);
   }
 
-  // 4) Saved answers
-  // 4) Saved answers. No match means no reply: a person answers these manually
-  return matchAnswer(text) || null;
+  // No match means no reply: a person answers these manually
+  return null;
 }
 
 // Reply ids can contain only letters, numbers, dots, dashes, colons, underscores
@@ -138,7 +156,9 @@ async function handleInboundMessage(msg) {
     return;
   }
 
-  if (/^\s*(stop|unsubscribe)\s*$/i.test(text)) return; // Reawap handles opt-outs itself
+  // NOTE: STOP/START are handled inside products.js (opt-out confirmation +
+  // ChatOptOut collection). Do NOT return early here — that would make the
+  // entire opt-out feature dead code.
 
   const reply = await getReply(phone, text);
   if (reply) await sendReplies(phone, msg.id, reply);

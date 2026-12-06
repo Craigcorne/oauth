@@ -3,6 +3,8 @@
 // - The entry with the MOST matching keywords wins; on a tie, the one higher in the list wins.
 // - Keep replies under ~300 characters so they stay cheap SMS.
 // - Anything in [EDIT: ...] is a placeholder you must replace (a warning is logged at startup).
+// - NOTE: greetings (hi/hello/habari...) are NOT handled here — products.js routes them
+//   to the category menu and uses them to recover opted-out customers.
 
 const SUPPORT = process.env.STORE_PHONE || "0112866754";
 const SITE = (process.env.SITE_URL || "www.ninetyone.co.ke").replace(/\/$/, "");
@@ -23,7 +25,7 @@ const answers = [
       "saa ngapi mnafungua",
     ],
     answer:
-      "We're open  Mon-Sat 10am-7pm. Orders on the website are accepted 24/7.",
+      "We're open Mon-Sat 10am-7pm. Orders on the website are accepted 24/7.",
   },
   {
     name: "location",
@@ -40,7 +42,8 @@ const answers = [
       "mnapatikana wapi",
     ],
     answer:
-      "You are welcome! You can find us at Hison Plaza, biashara street 2nd floor shop 203We're open  Mon-Sat 10am-7pm. Orders on the website are accepted 24/7. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
+      "You are welcome! Find us at Hison Plaza, Biashara Street, 2nd floor, shop 203. " +
+      "We're open Mon-Sat 10am-7pm. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
   },
   {
     name: "delivery",
@@ -58,7 +61,8 @@ const answers = [
       "mna deliver",
     ],
     answer:
-      "We deliver across Kenya, or you can pick up in-store for free. Delivery cost is shown at checkout. Express delivery available in nairobi within the hour. Typical delivery time: 1-3 days Nairobi, 3-5 days elsewhere.",
+      "We deliver across Kenya, or you can pick up in-store for free. Delivery cost is shown at checkout. " +
+      "Express delivery available in Nairobi within the hour. Typical delivery time: 1-3 days Nairobi, 3-5 days elsewhere.",
   },
   {
     name: "payment",
@@ -90,7 +94,7 @@ const answers = [
       "rudisha",
     ],
     answer:
-      "Returns policy, e.g. Returns/exchanges within 7 days with the tag attached. For help with a return call " +
+      "Returns/exchanges within 7 days with the tag attached. For help with a return call " +
       SUPPORT +
       ".",
   },
@@ -147,46 +151,43 @@ const answers = [
     keywords: ["thanks", "thank you", "asante", "shukran", "sawa"],
     answer: "You're welcome! Anything else, just text us.",
   },
-  {
-    // Keep greeting last so specific questions win ties
-    name: "greeting",
-    keywords: [
-      "hi",
-      "hello",
-      "hey",
-      "habari",
-      "mambo",
-      "jambo",
-      "sasa",
-      "good morning",
-      "good afternoon",
-      "good evening",
-    ],
-    answer: "Hi! Welcome to ninetyone.How can i help you today.",
-  },
 ];
 
-const normalize = (s) =>
-  " " +
-  String(s)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim() +
-  " ";
+// ── Matching ────────────────────────────────────────────────────────────────
+const stem = (w) =>
+  w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w;
+
+// Accepted forms of a keyword word: itself + its stem + common suffixes.
+// "deliver" matches "delivery"/"delivered", "discount" matches "discounted",
+// but "where" no longer matches "wherever" and "thanks" not "thanksgiving".
+const variants = (w) => {
+  const s = stem(w);
+  return [w, s, s + "y", s + "ed", s + "ing", s + "es"];
+};
 
 /** Returns the best saved answer for a message, or null if nothing matches. */
 function matchAnswer(text) {
-  const t = normalize(text);
+  const toks = new Set(
+    String(text)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(stem),
+  );
+
   let best = null;
   let bestScore = 0;
-
   for (const entry of answers) {
-    const score = entry.keywords.filter((k) => {
-      const kw = k.toLowerCase();
-      // Short keywords ("hi", "open") must match a whole word.
-      // Longer ones also match variants: "discount" matches "discounts", "deliver" matches "delivery".
-      return kw.length >= 5 ? t.includes(` ${kw}`) : t.includes(` ${kw} `);
-    }).length;
+    // Every word of a keyword must appear: "opening hours" needs both "open" and "hour(s)"
+    const score = entry.keywords.filter((k) =>
+      k
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean)
+        .every((w) => variants(w).some((v) => toks.has(v))),
+    ).length;
     if (score > bestScore) {
       best = entry;
       bestScore = score;
