@@ -557,11 +557,11 @@ async function menuReply(phone, items, intro) {
     phone,
     cats.map((c) => c.name),
   );
-  const lines = cats.map((c, n) => `${n + 1}. ${c.name} (${c.count})`);
+  const lines = cats.map((c, n) => `${n + 1}. ${c.name} )`);
   return [
     `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name (you can pick more than one, e.g. "1 and 2" or "jeans and shirts"), or *ALL* to see every product.` +
       (SITE ? `\nBrowse: ${SITE}` : "") +
-      `\n\n_Type STOP anytime to unsubscribe._`,
+      `\n\n_Type STOP anytime to STOP._`,
   ];
 }
 
@@ -622,7 +622,7 @@ async function allProductsReply(phone, items, heading) {
   cur +=
     `\n\nReply with a product name to get its photo, sizes and colors.` +
     (SITE ? `\nBrowse: ${SITE}` : "") +
-    `\nReply *MENU* for categories or *STOP* to unsubscribe.`;
+    `\nReply *MENU* for categories or *STOP* to stop`;
   chunks.push(cur.trim());
   return chunks;
 }
