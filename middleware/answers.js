@@ -94,16 +94,16 @@ const answers = [
       SUPPORT +
       ".",
   },
-  {
-    name: "sizes",
-    keywords: ["size", "sizes", "sizing", "fit", "saizi"],
-    answer:
-      "Each product page has a size guide" +
-      (SITE ? " at " + SITE : "") +
-      ". Not sure? Call " +
-      SUPPORT +
-      " and we'll help you pick.",
-  },
+  // {
+  //   name: "sizes",
+  //   keywords: ["size", "sizes", "sizing", "fit", "saizi"],
+  //   answer:
+  //     "Each product page has a size guide" +
+  //     (SITE ? " at " + SITE : "") +
+  //     ". Not sure? Call " +
+  //     SUPPORT +
+  //     " and we'll help you pick.",
+  // },
   {
     name: "deals",
     keywords: [

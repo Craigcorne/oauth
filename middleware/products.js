@@ -32,6 +32,18 @@ const ChatContext =
     }),
   );
 
+// Customers who texted STOP. Kept in its own collection (no TTL) so an opt-out
+// survives until they text START — even weeks later.
+const ChatOptOut =
+  mongoose.models.ChatOptOut ||
+  mongoose.model(
+    "ChatOptOut",
+    new mongoose.Schema({
+      phone: { type: String, unique: true, index: true },
+      updatedAt: { type: Date, default: Date.now },
+    }),
+  );
+
 async function saveState(phone, fields) {
   try {
     await ChatContext.updateOne(
@@ -59,6 +71,37 @@ async function getState(phone) {
     console.error("[products] could not read context:", err.message);
   }
   return null;
+}
+
+// ── Opt-out (STOP / START) ──────────────────────────────────────────────────
+async function optOut(phone) {
+  try {
+    await ChatOptOut.updateOne(
+      { phone },
+      { $set: { phone, updatedAt: new Date() } },
+      { upsert: true },
+    );
+    await ChatContext.deleteOne({ phone });
+  } catch (err) {
+    console.error("[products] opt-out failed:", err.message);
+  }
+}
+
+async function isOptedOut(phone) {
+  try {
+    return !!(await ChatOptOut.findOne({ phone }).lean());
+  } catch (err) {
+    console.error("[products] could not read opt-out:", err.message);
+    return false;
+  }
+}
+
+async function clearOptOut(phone) {
+  try {
+    await ChatOptOut.deleteOne({ phone });
+  } catch (err) {
+    console.error("[products] could not clear opt-out:", err.message);
+  }
 }
 
 // ── Text helpers ────────────────────────────────────────────────────────────
@@ -127,6 +170,16 @@ const CATALOG_INTENT =
   /\b(catalog|catalogue|products|collection|collections|what do you (sell|have)|what you (sell|have)|bidhaa|menu|browse)\b/i;
 // "all", used on its own after the category menu, or with a catalog request ("all products")
 const ALL_WORD = /\b(all|everything|yote)\b/i;
+
+// ── Customer-service commands ───────────────────────────────────────────────
+// STOP on its own line: unsubscribe. Anchored so "please stop making it tight" never triggers it.
+const STOP_INTENT = /^\s*(stop|unsubscribe|cancel|quit)\s*[.!]*\s*$/i;
+// START / MENU: bring the customer back and show the menu
+const START_INTENT =
+  /^\s*(start|begin|menu|catalog|catalogue|categories)\s*[.!]*\s*$/i;
+// Plain greetings route to the menu too — feels like a real customer-service line
+const GREETING_INTENT =
+  /^\s*(hi|hello|hey|habari|mambo|sasa|good (morning|afternoon|evening))\s*[.!]*\s*$/i;
 
 // ── Catalog (names + categories, cached per instance) ───────────────────────
 let catalog = { at: 0, items: [] };
@@ -465,7 +518,7 @@ async function cardsReply(
     let hint = "";
     if (lead) {
       const v = lead.variants.find((x) => inStockSizes(x).length);
-      hint = `\n\nReply with a product name and your size to check stock, e.g. "${lead.name} ${inStockSizes(v)[0]}".`;
+      hint = `\n\nReply with a product name and your size to check stock, e.g. "${lead.name} ${inStockSizes(v)[0]}".\nReply *MENU* for the category list or *STOP* to unsubscribe.`;
     }
     if (items.length > products.length && SITE) hint += `\nSee all: ${SITE}`;
     cards[cards.length - 1].text += hint;
@@ -506,8 +559,9 @@ async function menuReply(phone, items, intro) {
   );
   const lines = cats.map((c, n) => `${n + 1}. ${c.name} (${c.count})`);
   return [
-    `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name (you can pick more than one, e.g. "1 and 2"), or *ALL* to see every product.` +
-      (SITE ? `\nBrowse: ${SITE}` : ""),
+    `${intro}\n\n${lines.join("\n")}\n\nReply with a number or category name (you can pick more than one, e.g. "1 and 2" or "jeans and shirts"), or *ALL* to see every product.` +
+      (SITE ? `\nBrowse: ${SITE}` : "") +
+      `\n\n_Type STOP anytime to unsubscribe._`,
   ];
 }
 
@@ -567,7 +621,8 @@ async function allProductsReply(phone, items, heading) {
   }
   cur +=
     `\n\nReply with a product name to get its photo, sizes and colors.` +
-    (SITE ? `\nBrowse: ${SITE}` : "");
+    (SITE ? `\nBrowse: ${SITE}` : "") +
+    `\nReply *MENU* for categories or *STOP* to unsubscribe.`;
   chunks.push(cur.trim());
   return chunks;
 }
@@ -644,23 +699,54 @@ async function multiReply(phone, picks, { wantsAll = false, text = "" } = {}) {
 }
 
 /**
- * Handles ads ("more info on this product"), "what do you sell?" (category menu),
- * "ALL", product names, categories ("jeans") and size/color follow-ups.
+ * Customer-service style handler:
+ *   - MENU / greeting          -> numbered category menu
+ *   - "3" or "jeans"           -> both pick a category (number OR name)
+ *   - product name, sizes      -> details / stock checks (as before)
+ *   - STOP                     -> unsubscribe (bot goes silent until START)
+ *   - START / MENU             -> resubscribe + show the menu
  * Returns an array of reply items (string, or { text, mediaUrl }), or null
  * if the message isn't about products.
  */
 async function productReply(phone, text) {
+  // 0) STOP: unsubscribe. Works from ANY state, even if the 30-min context expired.
+  if (STOP_INTENT.test(text)) {
+    await optOut(phone);
+    return [
+      "You have been unsubscribed \u2705 You won't receive any more messages from us.\n\nReply *START* anytime to see the menu again.",
+    ];
+  }
+
+  // Opted out: stay completely silent unless they text START / a greeting.
+  // (Returning null means your webhook should send nothing.)
+  const optedOut = await isOptedOut(phone);
+  if (optedOut && !(START_INTENT.test(text) || GREETING_INTENT.test(text))) {
+    return null;
+  }
+  if (optedOut) await clearOptOut(phone); // they came back — resubscribe
+
   const items = await getCatalog();
   const t = ` ${words(text).map(stem).join(" ")} `;
   const state = await getState(phone);
 
-  // 1) A product named in the message (longest name wins)
+  // 1) Greeting or MENU/CATALOG on its own: go straight to the numbered menu
+  if (GREETING_INTENT.test(text) || START_INTENT.test(text)) {
+    return (
+      (await menuReply(
+        phone,
+        items,
+        "Welcome to Ninety One! Here's what we have:",
+      )) || allProductsReply(phone, items, "Everything we have")
+    );
+  }
+
+  // 2) A product named in the message (longest name wins)
   const named = items
     .filter((i) => i.n && t.includes(i.n.phrase))
     .sort((a, b) => b.n.phrase.length - a.n.phrase.length)[0];
   if (named) return showProduct(phone, named.id, text);
 
-  // 2) Follow-up about the product they were just looking at ("L", "black", "XL light blue")
+  // 3) Follow-up about the product they were just looking at ("L", "black", "XL light blue")
   if (state?.productId) {
     const p = await loadProduct(state.productId);
     if (p) {
@@ -672,24 +758,45 @@ async function productReply(phone, text) {
     }
   }
 
-  // 3) They answered the category menu with one or more numbers ("2", "1 and 2")
-  if (state?.awaiting === "category") {
-    const nums = parsePicks(text);
-    if (nums) {
-      const picks = nums
-        .slice(0, MAX_PICKS)
-        .map((n) => state.options?.[n - 1])
-        .filter(Boolean)
-        .map((name) => ({
-          name,
-          group: items.filter((i) => categoryOf(i) === name),
-        }))
-        .filter((p) => p.group.length);
-      if (picks.length) return multiReply(phone, picks);
+  // 4) They typed one or more numbers ("2", "1 and 2", "1,2"): pick from the menu.
+  //    Works whenever a menu is on screen; if none is, show the menu first so they
+  //    can see what each number means.
+  const nums = parsePicks(text);
+  if (nums?.length) {
+    const options =
+      state?.awaiting === "category" && state.options?.length
+        ? state.options
+        : null;
+
+    if (!options) {
+      return menuReply(
+        phone,
+        items,
+        'Here\'s what we have — reply with a number (or a name like "jeans") to pick:',
+      );
     }
+
+    const picks = nums
+      .slice(0, MAX_PICKS)
+      .map((n) => options[n - 1])
+      .filter(Boolean)
+      .map((name) => ({
+        name,
+        group: items.filter((i) => categoryOf(i) === name),
+      }))
+      .filter((p) => p.group.length);
+
+    if (picks.length) return multiReply(phone, picks);
+
+    // Number didn't match the menu — show it again instead of going silent
+    return menuReply(
+      phone,
+      items,
+      "I didn't catch that number. Here's the menu again — reply with a number or a category name:",
+    );
   }
 
-  // 4) One or more categories named in the message ("jeans", "jeans and shirts", "all shirts")
+  // 5) One or more categories named in the message ("jeans", "jeans and shirts", "all shirts")
   const wantsAll = ALL_WORD.test(text);
   const groups = matchedGroups(items, t).slice(0, MAX_PICKS);
   if (groups.length) {
@@ -700,7 +807,7 @@ async function productReply(phone, text) {
     );
   }
 
-  // 5) "What do you sell?" -> category menu. "ALL" (after the menu, or "all products") -> everything.
+  // 6) "What do you sell?" -> category menu. "ALL" (after the menu, or "all products") -> everything.
   const catalogIntent = CATALOG_INTENT.test(text);
   if (wantsAll && (catalogIntent || state?.awaiting === "category")) {
     return allProductsReply(phone, items, "Everything we have");
@@ -712,7 +819,7 @@ async function productReply(phone, text) {
     );
   }
 
-  // 6) Loose keyword search over product names
+  // 7) Loose keyword search over product names
   const tokens = words(text)
     .map(stem)
     .filter((w) => w.length >= 4 && !STOP.has(w));
@@ -732,7 +839,7 @@ async function productReply(phone, text) {
     }
   }
 
-  // 7) Generic ad / "more info" message with no product named: let them pick a category
+  // 8) Generic ad / "more info" message with no product named: let them pick a category
   if (INFO_INTENT.test(text)) {
     return menuReply(
       phone,
@@ -741,7 +848,12 @@ async function productReply(phone, text) {
     );
   }
 
-  return null;
+  // 9) Nothing matched at all: show the menu rather than leaving them on read
+  return menuReply(
+    phone,
+    items,
+    'I can help you find products. Pick a category below, or send a product name (e.g. "jeans"):',
+  );
 }
 
 module.exports = { productReply };
