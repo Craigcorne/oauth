@@ -29,6 +29,7 @@ const ChatContext =
       awaiting: String, // "category" / "subcategory" while we wait for a menu pick
       options: [String], // the categories/subcategories we offered, in order
       parent: String, // the category a subcategory menu belongs to
+      menuOptions: [String], // the category menu we already sent: kept for the whole chat so it is never re-sent on its own, and its numbers keep working
       updatedAt: { type: Date, default: Date.now, expires: 1800 }, // MongoDB auto-deletes after 30 min
     }),
   );
@@ -66,6 +67,7 @@ const askCategory = (phone, options) =>
     awaiting: "category",
     options,
     parent: null,
+    menuOptions: options, // remember the menu went out (see productReply)
   });
 
 // Waiting for a subcategory pick inside a chosen category (e.g. T-Shirts -> Graphic / Plain)
@@ -182,9 +184,11 @@ const INFO_INTENT =
 
 // "What do you sell?" / "send me your catalog"
 const CATALOG_INTENT =
-  /\b(catalog|catalogue|products|collection|collections|what do you (sell|have)|what you (sell|have)|bidhaa|menu|browse)\b/i;
+  /\b(catalog|catalogue|products|collection|collections|what do you (sell|have)|what you (sell|have)|bidhaa|orodha|categories|category|price list|menu|browse)\b/i;
 // "all", used on its own after the category menu, or with a catalog request ("all products")
 const ALL_WORD = /\b(all|everything|yote)\b/i;
+// Just "all": the menu says "reply ALL to see every product", which keeps working once the menu has been sent
+const BARE_ALL = /^\s*(all|everything|yote)\s*[.!]*\s*$/i;
 
 // ── Customer-service commands ───────────────────────────────────────────────
 // STOP on its own line: unsubscribe. Anchored so "please stop making it tight" never triggers it.
@@ -755,6 +759,10 @@ async function multiReply(phone, picks, { wantsAll = false, text = "" } = {}) {
  *   - product name, sizes      -> details / stock checks (as before)
  *   - STOP                     -> unsubscribe (bot goes silent until START)
  *   - START / MENU             -> resubscribe + show the menu
+ *   - the menu goes out ONCE per chat (first greeting / ad click / unmatched
+ *     message). After that it is only sent when the customer asks for it
+ *     (MENU, "catalog", "what do you sell?"); anything we can't answer gets no
+ *     reply, so a person can follow up.
  * Returns an array of reply items (string, or { text, mediaUrl }), or null
  * if the message isn't about products.
  */
@@ -779,8 +787,15 @@ async function productReply(phone, text) {
   const t = ` ${words(text).map(stem).join(" ")} `;
   const state = await getState(phone);
 
-  // 1) Greeting or MENU/CATALOG on its own: go straight to the numbered menu
-  if (GREETING_INTENT.test(text) || START_INTENT.test(text)) {
+  // Has this customer already been sent the category menu in this chat? If so we
+  // never push it again on our own: it only goes out again when they ask for it.
+  const menuSent = !!state?.menuOptions?.length;
+
+  // 1) MENU / START on its own = the customer asked for the menu: always send it.
+  //    A plain greeting gets the menu too, but only if they haven't seen it yet.
+  const askedForMenu = START_INTENT.test(text);
+  if (askedForMenu || GREETING_INTENT.test(text)) {
+    if (menuSent && !askedForMenu) return null;
     return (
       (await menuReply(
         phone,
@@ -815,10 +830,18 @@ async function productReply(phone, text) {
   //    can see what each number means.
   const nums = parsePicks(text);
   if (nums?.length) {
-    const isMenu =
-      state?.awaiting === "category" || state?.awaiting === "subcategory";
-    const options = isMenu && state.options?.length ? state.options : null;
+    // Numbers answer whichever menu is on screen: the subcategory list if that's
+    // what we just asked, otherwise the category menu sent earlier (still valid
+    // after product cards have been shown, so we never need to re-send it).
+    const onSub =
+      state?.awaiting === "subcategory" && state.options?.length > 0;
+    const options = onSub
+      ? state.options
+      : state?.menuOptions?.length
+        ? state.menuOptions
+        : null;
 
+    // No menu sent yet in this chat: show it so the numbers mean something
     if (!options) {
       return menuReply(
         phone,
@@ -833,25 +856,22 @@ async function productReply(phone, text) {
       .filter(Boolean)
       .map((name) => ({
         name,
-        group:
-          state.awaiting === "subcategory"
-            ? items.filter(
-                (i) =>
-                  i.subcategory === name &&
-                  (!state.parent || i.category === state.parent),
-              )
-            : items.filter((i) => categoryOf(i) === name),
+        group: onSub
+          ? items.filter(
+              (i) =>
+                i.subcategory === name &&
+                (!state.parent || i.category === state.parent),
+            )
+          : items.filter((i) => categoryOf(i) === name),
       }))
       .filter((p) => p.group.length);
 
     if (picks.length) return multiReply(phone, picks);
 
-    // Number didn't match the menu — show it again instead of going silent
-    return menuReply(
-      phone,
-      items,
-      "I didn't catch that number. Here's the menu again — reply with a number or a category name:",
-    );
+    // Number outside the list: point back to the menu instead of re-sending it
+    return [
+      `Please reply with a number from 1 to ${options.length}, or type *MENU* to see the category list again.`,
+    ];
   }
 
   // 5) One or more categories named in the message ("jeans", "jeans and shirts", "all shirts")
@@ -871,7 +891,8 @@ async function productReply(phone, text) {
     wantsAll &&
     (catalogIntent ||
       state?.awaiting === "category" ||
-      state?.awaiting === "subcategory")
+      state?.awaiting === "subcategory" ||
+      (menuSent && BARE_ALL.test(text)))
   ) {
     return allProductsReply(phone, items, "Everything we have");
   }
@@ -886,6 +907,11 @@ async function productReply(phone, text) {
   //    the customer selects from the menu (a number, or a category name).
   //    Unmatched text falls through to the menu / silence below.
 
+  // From here on the only thing left to do is send the category menu unprompted.
+  // If the customer already has it, stay quiet (a person follows up on anything we
+  // couldn't answer). They can type MENU whenever they want it again.
+  if (menuSent) return null;
+
   // 8) Generic ad / "more info" message with no product named: let them pick a category
   if (INFO_INTENT.test(text)) {
     return menuReply(
@@ -895,7 +921,7 @@ async function productReply(phone, text) {
     );
   }
 
-  // 9) Nothing matched at all: show the menu rather than leaving them on read
+  // 9) Nothing matched at all and they haven't seen the menu yet: show it (once)
   return menuReply(
     phone,
     items,
