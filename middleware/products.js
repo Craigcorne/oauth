@@ -702,6 +702,8 @@ async function multiReply(phone, picks, { wantsAll = false, text = "" } = {}) {
  * Customer-service style handler:
  *   - MENU / greeting          -> numbered category menu
  *   - "3" or "jeans"           -> both pick a category (number OR name)
+ *   - products (cards/details) -> ONLY after a menu selection; cold product
+ *                                 names or keyword matches never send products
  *   - product name, sizes      -> details / stock checks (as before)
  *   - STOP                     -> unsubscribe (bot goes silent until START)
  *   - START / MENU             -> resubscribe + show the menu
@@ -740,11 +742,13 @@ async function productReply(phone, text) {
     );
   }
 
-  // 2) A product named in the message (longest name wins)
+  // 2) A product named in the message (longest name wins) — only answered
+  //    during an active session (customer selected from the menu recently).
+  //    Cold product names fall through to the menu; no products are sent.
   const named = items
     .filter((i) => i.n && t.includes(i.n.phrase))
     .sort((a, b) => b.n.phrase.length - a.n.phrase.length)[0];
-  if (named) return showProduct(phone, named.id, text);
+  if (named && state) return showProduct(phone, named.id, text);
 
   // 3) Follow-up about the product they were just looking at ("L", "black", "XL light blue")
   if (state?.productId) {
@@ -819,25 +823,9 @@ async function productReply(phone, text) {
     );
   }
 
-  // 7) Loose keyword search over product names
-  const tokens = words(text)
-    .map(stem)
-    .filter((w) => w.length >= 4 && !STOP.has(w));
-  if (tokens.length) {
-    const scored = items
-      .map((i) => ({
-        i,
-        score: i.n ? tokens.filter((w) => i.n.words.has(w)).length : 0,
-      }))
-      .filter((x) => x.score > 0);
-    if (scored.length) {
-      const best = Math.max(...scored.map((x) => x.score));
-      const top = scored.filter((x) => x.score === best).map((x) => x.i);
-      if (top.length === 1) return showProduct(phone, top[0].id, text);
-      await settle(phone);
-      return cardsReply(top, "Here's what we found:");
-    }
-  }
+  // 7) Loose keyword search removed on purpose: products are ONLY sent after
+  //    the customer selects from the menu (a number, or a category name).
+  //    Unmatched text falls through to the menu / silence below.
 
   // 8) Generic ad / "more info" message with no product named: let them pick a category
   if (INFO_INTENT.test(text)) {

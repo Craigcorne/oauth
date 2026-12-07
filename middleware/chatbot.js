@@ -144,16 +144,18 @@ async function handleInboundMessage(msg) {
 
   const text = (msg.text || "").trim();
 
-  // A photo, voice note, sticker... with no caption
+  // A voice note, video, document or sticker with no caption. An IMAGE gets
+  // no reply at all — the customer may be sending a screenshot or order photo,
+  // and those are handled by a person, not the bot.
   if (!text) {
-    if (["image", "audio", "video", "document"].includes(msg.type)) {
+    if (["audio", "video", "document"].includes(msg.type)) {
       await sendReplies(
         phone,
         msg.id,
         `Thanks! I can only read text messages here. Type your question, or call us on ${SUPPORT}.`,
       );
     }
-    return;
+    return; // images: stay silent
   }
 
   // NOTE: STOP/START are handled inside products.js (opt-out confirmation +
