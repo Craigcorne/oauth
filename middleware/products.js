@@ -26,8 +26,9 @@ const ChatContext =
     new mongoose.Schema({
       phone: { type: String, unique: true, index: true },
       productId: String, // the product they're looking at (for "L", "black"...)
-      awaiting: String, // "category" while we wait for them to pick from the category menu
-      options: [String], // the categories we offered, in order
+      awaiting: String, // "category" / "subcategory" while we wait for a menu pick
+      options: [String], // the categories/subcategories we offered, in order
+      parent: String, // the category a subcategory menu belongs to
       updatedAt: { type: Date, default: Date.now, expires: 1800 }, // MongoDB auto-deletes after 30 min
     }),
   );
@@ -60,7 +61,21 @@ const remember = (phone, productId) =>
   saveState(phone, { productId, awaiting: null, options: [] });
 const settle = (phone) => saveState(phone, { awaiting: null, options: [] });
 const askCategory = (phone, options) =>
-  saveState(phone, { productId: null, awaiting: "category", options });
+  saveState(phone, {
+    productId: null,
+    awaiting: "category",
+    options,
+    parent: null,
+  });
+
+// Waiting for a subcategory pick inside a chosen category (e.g. T-Shirts -> Graphic / Plain)
+const askSubCategory = (phone, parent, options) =>
+  saveState(phone, {
+    productId: null,
+    awaiting: "subcategory",
+    parent,
+    options,
+  });
 
 async function getState(phone) {
   try {
@@ -627,6 +642,36 @@ async function allProductsReply(phone, items, heading) {
   return chunks;
 }
 
+// A category that contains several subcategories: ask which subcategory first.
+// Product images only go out after the customer picks one. Returns null when
+// the category has a single subcategory (or none) — caller sends products directly.
+async function subcategoryMenuReply(phone, group, label) {
+  const map = new Map();
+  for (const i of group) {
+    if (!i.subcategory) continue;
+    const e = map.get(i.subcategory) || {
+      name: i.subcategory,
+      count: 0,
+      sold: 0,
+    };
+    e.count += 1;
+    e.sold += i.sold;
+    map.set(i.subcategory, e);
+  }
+  const subs = [...map.values()].sort((a, b) => b.sold - a.sold);
+  if (subs.length < 2) return null;
+
+  await askSubCategory(
+    phone,
+    label,
+    subs.map((s) => s.name),
+  );
+  const lines = subs.map((s, n) => `${n + 1}. ${s.name} (${s.count})`);
+  return [
+    `*${label}* — which one would you like?\n\n${lines.join("\n")}\n\nReply with a number or a name (you can pick more than one, e.g. "1 and 2").`,
+  ];
+}
+
 // A category (or search) with one or more products
 async function categoryReply(
   phone,
@@ -636,6 +681,9 @@ async function categoryReply(
 ) {
   if (group.length === 1) return showProduct(phone, group[0].id, text);
   if (wantsAll) return allProductsReply(phone, group, `All ${label}`);
+  // Several subcategories? Ask which one first — product images only after that pick.
+  const subMenu = await subcategoryMenuReply(phone, group, label);
+  if (subMenu) return subMenu;
   await settle(phone);
   return cardsReply(group, `Here's what we have in ${label}:`, { limit, hint });
 }
@@ -767,10 +815,9 @@ async function productReply(phone, text) {
   //    can see what each number means.
   const nums = parsePicks(text);
   if (nums?.length) {
-    const options =
-      state?.awaiting === "category" && state.options?.length
-        ? state.options
-        : null;
+    const isMenu =
+      state?.awaiting === "category" || state?.awaiting === "subcategory";
+    const options = isMenu && state.options?.length ? state.options : null;
 
     if (!options) {
       return menuReply(
@@ -786,7 +833,14 @@ async function productReply(phone, text) {
       .filter(Boolean)
       .map((name) => ({
         name,
-        group: items.filter((i) => categoryOf(i) === name),
+        group:
+          state.awaiting === "subcategory"
+            ? items.filter(
+                (i) =>
+                  i.subcategory === name &&
+                  (!state.parent || i.category === state.parent),
+              )
+            : items.filter((i) => categoryOf(i) === name),
       }))
       .filter((p) => p.group.length);
 
@@ -813,7 +867,12 @@ async function productReply(phone, text) {
 
   // 6) "What do you sell?" -> category menu. "ALL" (after the menu, or "all products") -> everything.
   const catalogIntent = CATALOG_INTENT.test(text);
-  if (wantsAll && (catalogIntent || state?.awaiting === "category")) {
+  if (
+    wantsAll &&
+    (catalogIntent ||
+      state?.awaiting === "category" ||
+      state?.awaiting === "subcategory")
+  ) {
     return allProductsReply(phone, items, "Everything we have");
   }
   if (catalogIntent) {
