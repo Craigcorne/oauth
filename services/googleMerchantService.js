@@ -440,6 +440,77 @@ async function deleteOffer(offerId) {
   });
 }
 
+/* BACKFILL: push existing products to Merchant Center
+ *
+ * Usage: await merchantSyncAllProducts(Product, { dryRun: true })
+ * Options:
+ *   filter   – Mongo filter (default: { isActive: true })
+ *   dryRun   – count offers only, send nothing
+ *   delayMs  – pause between products to stay under rate limits (default 200)
+ */
+async function merchantSyncAllProducts(
+  ProductModel,
+  { filter = { isActive: true }, dryRun = false, delayMs = 200 } = {},
+) {
+  if (!ACCOUNT || !DATA_SOURCE_ID) {
+    throw new Error(
+      "GOOGLE_MERCHANT_ACCOUNT_ID / GOOGLE_MERCHANT_DATA_SOURCE_ID not set",
+    );
+  }
+
+  const summary = {
+    products: 0,
+    skipped: 0,
+    offers: 0,
+    succeeded: 0,
+    failed: 0,
+    failures: [],
+  };
+  const cursor = ProductModel.find(filter).lean().cursor();
+
+  for await (const product of cursor) {
+    if (!product.variants?.length) {
+      summary.skipped++;
+      continue;
+    }
+
+    const offers = offersFor(product);
+    summary.products++;
+    summary.offers += offers.length;
+
+    if (dryRun) {
+      console.log(`[dry run] ${product.slug}: ${offers.length} offers`);
+      continue;
+    }
+
+    const results = await settleInBatches(offers, (o) =>
+      insertOffer(product, o),
+    );
+    results.forEach((r, i) => {
+      if (r.status === "fulfilled") {
+        summary.succeeded++;
+      } else {
+        summary.failed++;
+        const reason = r.reason?.response?.data || r.reason?.message;
+        summary.failures.push({
+          slug: product.slug,
+          offerId: offers[i].offerId,
+          reason,
+        });
+        console.error(`⚠️ ${product.slug} offer ${offers[i].offerId}:`, reason);
+      }
+    });
+
+    console.log(`✓ ${product.slug}: ${offers.length} offers sent`);
+    if (delayMs) await new Promise((res) => setTimeout(res, delayMs));
+  }
+
+  console.log(
+    `Done. ${summary.products} products, ${summary.succeeded}/${summary.offers} offers ok, ${summary.failed} failed, ${summary.skipped} skipped.`,
+  );
+  return summary;
+}
+
 function logFailures(results, offers, label, slug) {
   results.forEach((r, i) => {
     if (r.status === "rejected") {
@@ -522,4 +593,5 @@ module.exports = {
   merchantPatchProduct,
   merchantDeleteProduct,
   merchantUpdateAvailability,
+  merchantSyncAllProducts,
 };

@@ -1,4 +1,4 @@
-import { sendMessage } from "./sendWhatsapp";
+import { sendMessage } from "./sendWhatsapp.js";
 
 /**
  * Convert a Kenyan number to E.164 (+254...). Returns null if it isn't valid.
