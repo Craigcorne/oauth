@@ -15,6 +15,9 @@ const Location = require("../models/location");
 const { verifyLedgerIntegrity, recordLedgerEntry } = require("../utils/hy");
 const { recordPointsLedgerEntry } = require("../utils/pointsLedger");
 const { notifyOrderPlaced } = require("../middleware/orderNotification");
+const {
+  merchantUpdateAvailability,
+} = require("../services/googleMerchantService");
 
 // In-memory cache (5 min TTL)
 const orderCache = new NodeCache({ stdTTL: 300, checkperiod: 320 });
@@ -532,6 +535,25 @@ router.post(
           soldErr.message,
         );
       }
+      // 3b. Sync availability to Google Merchant (non-blocking per product)
+      const uniqueProductIds = [
+        ...new Set(cartItems.map((i) => i.productId).filter(Boolean)),
+      ];
+      Promise.allSettled(
+        uniqueProductIds.map(async (pid) => {
+          const p = await Product.findById(pid).lean();
+          if (p) await merchantUpdateAvailability(p);
+        }),
+      ).then((results) =>
+        results.forEach((r) => {
+          if (r.status === "rejected") {
+            console.error(
+              "Merchant availability sync failed (non-critical):",
+              r.reason?.message,
+            );
+          }
+        }),
+      );
       // 3c. Build user payload
       const userPayload = {
         avatar: user.avatar,

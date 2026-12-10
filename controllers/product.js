@@ -11,6 +11,12 @@ const NodeCache = require("node-cache");
 const QRCodeModel = require("../models/qrCode");
 const { syncProductQRCodes } = require("../utils/qrCodeService");
 const crypto = require("crypto");
+const {
+  merchantInsertProduct,
+  merchantPatchProduct,
+  merchantDeleteProduct,
+  merchantUpdateAvailability,
+} = require("../services/googleMerchantService");
 const router = express.Router();
 
 /* ─── Cache Setup ─────────────────────────────────────────────────── */
@@ -337,6 +343,14 @@ router.post(
       /* ─── CREATE PRODUCT ─── */
       product = await Product.create(payload);
       flushProducts();
+      try {
+        await merchantInsertProduct(product);
+      } catch (gErr) {
+        console.error(
+          "⚠️ Google Merchant insert failed (non-blocking):",
+          gErr.message,
+        );
+      }
 
       /* ─── GENERATE QR CODES ─── */
       let qrCodes = [];
@@ -950,6 +964,16 @@ router.put(
 
       flushProducts();
 
+      // ─── GOOGLE MERCHANT (non-blocking) ───
+      try {
+        await merchantPatchProduct(product, existing);
+      } catch (gErr) {
+        console.error(
+          "⚠️ Google Merchant patch failed (non-blocking):",
+          gErr.message,
+        );
+      }
+
       // ═══════════════════════════════════════════════════════════════
       // 4️⃣ GENERATE QR CODES (diff-aware, same pattern as create)
       // ═══════════════════════════════════════════════════════════════
@@ -1244,7 +1268,14 @@ router.delete(
 
       await Product.findByIdAndDelete(req.params.id);
       flushProducts(); // ← invalidate cache
-
+      try {
+        await merchantDeleteProduct(product);
+      } catch (gErr) {
+        console.error(
+          "⚠️ Google Merchant delete failed (non-blocking):",
+          gErr.message,
+        );
+      }
       res.status(200).json({
         success: true,
         message: "Product and associated images deleted successfully",
