@@ -178,13 +178,30 @@ async function insertOffer(product, offer) {
   );
 }
 
-async function patchOffer(product, offer, updateMask = "productAttributes") {
+// attributes that can disappear from an offer (sale ended, image removed...).
+// Listing them in the mask without a body value tells Google to delete them.
+const OPTIONAL_ATTRS = [
+  "imageLink",
+  "additionalImageLinks",
+  "material",
+  "size",
+  "gender",
+  "salePrice",
+];
+
+async function patchOffer(product, offer, fields) {
+  const body = buildProductInput(product, offer);
+  const attrs = fields || [
+    ...new Set([...Object.keys(body.productAttributes), ...OPTIONAL_ATTRS]),
+  ];
+  const updateMask = attrs.map((k) => `productAttributes.${k}`).join(",");
+
   try {
     return await call(
       "PATCH",
       `${BASE}/${productInputName(offer.offerId)}`,
       { updateMask, dataSource: dataSourceName },
-      buildProductInput(product, offer),
+      body,
     );
   } catch (err) {
     if (is404(err)) return insertOffer(product, offer); // not in GMC yet → create it
@@ -258,7 +275,7 @@ async function merchantUpdateAvailability(product) {
   if (!ready(product)) return;
   const offers = offersFor(product);
   const results = await settleInBatches(offers, (o) =>
-    patchOffer(product, o, "productAttributes"),
+    patchOffer(product, o, ["availability", "price", "salePrice"]),
   );
   logFailures(results, offers, "availability sync", product.slug);
 }
