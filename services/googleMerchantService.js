@@ -578,14 +578,20 @@ async function merchantDeleteProduct(product) {
 }
 
 /* INVENTORY SYNC after orders: patch only availability + price per offer */
+
+/* INVENTORY SYNC after orders: update product attributes */
 async function merchantUpdateAvailability(product) {
   if (!ready(product)) return;
+
   const offers = offersFor(product);
-  const mask =
-    "productAttributes.availability,productAttributes.price,productAttributes.salePrice";
+
+  // Merchant API only accepts top-level update mask paths.
+  const mask = "productAttributes";
+
   const results = await settleInBatches(offers, (o) =>
     patchOffer(product, o, mask),
   );
+
   logFailures(results, offers, "availability sync", product.slug);
 }
 
