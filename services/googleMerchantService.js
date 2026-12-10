@@ -392,7 +392,8 @@ function buildProductInput(product, offer) {
     ageGroup: "ADULT",
     ...(gender && { gender }),
     color: colorName,
-    ...(size?.size && { sizes: [size.size] }),
+    ...(product.material && { material: product.material }),
+    ...(size?.size && { size: size.size }),
     availability: offerAvailability(offer),
     ...buildPriceFields(product, currency),
     productTypes: [
