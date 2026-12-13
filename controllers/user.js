@@ -22,6 +22,7 @@ const {
 const { recordPointsLedgerEntry } = require("../utils/pointsLedger");
 const { findOrCreateOAuthUser } = require("../middleware/user");
 const baseCookieOptions = require("../utils/cookieoptions");
+const { saveTikTokTokens } = require("../middleware/tiktpkTokens");
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:3000";
 
 function closePopupWithMessage(res, source) {
@@ -219,25 +220,28 @@ router.post(
       }),
       { headers: { "Content-Type": "application/x-www-form-urlencoded" } },
     );
+    const tokenData = tokenRes.data;
 
-    const { access_token } = tokenRes.data;
-    if (!access_token)
-      throw new ErrorHandler("TikTok did not return an access token", 401);
-
+    if (!tokenData.access_token || !tokenData.refresh_token) {
+      throw new ErrorHandler(
+        tokenData.error_description || "TikTok did not return tokens",
+        401,
+      );
+    }
     const userRes = await axios.get(
       "https://open.tiktokapis.com/v2/user/info/?fields=open_id,union_id,display_name,avatar_url",
-      { headers: { Authorization: `Bearer ${access_token}` } },
+      { headers: { Authorization: `Bearer ${tokenData.access_token}` } },
     );
     const ttk = userRes.data?.data?.user;
     if (!ttk?.open_id)
       throw new ErrorHandler("Could not fetch TikTok profile", 400);
-
+    const providerId = ttk.union_id || ttk.open_id;
     let result;
     try {
       result = await findOrCreateOAuthUser(
         "tiktok",
         {
-          providerId: ttk.union_id || ttk.open_id,
+          providerId,
           name: ttk.display_name,
           email: `${ttk.union_id || ttk.open_id}@tiktok.oauth.local`,
           avatarUrl: ttk.avatar_url,
@@ -259,6 +263,7 @@ router.post(
     const isNew = result.isNew ?? false;
 
     assertActive(user);
+    await saveTikTokTokens({ userId: user._id, providerId, tokenData });
 
     /* 2FA for elevated users — returned as JSON, frontend opens the modal */
     if (!isNew && user.role !== "user") {
