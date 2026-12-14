@@ -2,7 +2,7 @@ const express = require("express");
 const { isAuthenticated } = require("../middleware/auth");
 const ErrorHandler = require("../utils/ErrorHandler");
 const router = express.Router();
-const c = require("../controllers/socialController");
+const c = require("../routes/socialController");
 
 // Adjust these to match your project
 
