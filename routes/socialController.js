@@ -9,7 +9,7 @@ const SocialAccount = require("../models/socialAccount");
 const { getValidTikTokAccessToken } = require("../middleware/tiktpkTokens");
 const catchAsyncErrors = require("../middleware/catchAsyncErrors");
 const ErrorHandler = require("../utils/ErrorHandler");
-const meta = require("../services/metaService");
+const meta = require("../services/metaServices");
 const tiktok = require("../services/tiktokPublish");
 
 const DAILY_LIMIT = 25;
