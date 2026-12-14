@@ -13,8 +13,8 @@ const cfg = () => ({
 const facebookReady = () => Boolean(cfg().token && cfg().pageId);
 const instagramReady = () => Boolean(cfg().token && cfg().igId);
 
-async function call(method, path, fields = {}) {
-  const { token } = cfg();
+async function call(method, path, fields = {}, tokenOverride) {
+  const token = tokenOverride || cfg().token;
   try {
     const { data } = await axios({
       method,
@@ -33,6 +33,26 @@ async function call(method, path, fields = {}) {
         : `Meta request failed: ${err.message}`,
     );
   }
+}
+
+/* ─── Facebook Page token ───
+   Unpublished photos (needed for multi-photo posts) only work when the request
+   uses a PAGE access token. If META_PAGE_ACCESS_TOKEN is actually a user or
+   system-user token, exchange it for the real Page token once and cache it.
+   If META_PAGE_ACCESS_TOKEN is already a Page token, this returns the same one. */
+
+let pageTokenCache = null;
+
+async function getPageToken() {
+  if (pageTokenCache) return pageTokenCache;
+  const { pageId } = cfg();
+  try {
+    const r = await call("get", pageId, { fields: "access_token" });
+    pageTokenCache = r.access_token || cfg().token;
+  } catch {
+    pageTokenCache = cfg().token; // fall back to the configured token
+  }
+  return pageTokenCache;
 }
 
 // Instagram creates containers asynchronously. Poll until FINISHED.
@@ -57,36 +77,49 @@ async function waitForContainer(id, { tries = 12, delay = 2000 } = {}) {
 // 1 image -> normal photo post. 2+ images -> one multi-photo post.
 async function postFacebookPhotos({ images, message }) {
   const { pageId } = cfg();
+  const pageToken = await getPageToken();
 
   if (images.length === 1) {
-    const r = await call("post", `${pageId}/photos`, {
-      url: images[0],
-      caption: message,
-      published: true,
-    });
+    const r = await call(
+      "post",
+      `${pageId}/photos`,
+      { url: images[0], caption: message, published: true },
+      pageToken,
+    );
     return r.post_id || r.id;
   }
 
   const ids = await Promise.all(
     images.map((url) =>
-      call("post", `${pageId}/photos`, { url, published: false }).then(
-        (r) => r.id,
-      ),
+      call(
+        "post",
+        `${pageId}/photos`,
+        { url, published: false },
+        pageToken,
+      ).then((r) => r.id),
     ),
   );
-  const r = await call("post", `${pageId}/feed`, {
-    message,
-    attached_media: ids.map((id) => ({ media_fbid: id })),
-  });
+  const r = await call(
+    "post",
+    `${pageId}/feed`,
+    {
+      message,
+      attached_media: ids.map((id) => ({ media_fbid: id })),
+    },
+    pageToken,
+  );
   return r.id;
 }
 
 async function postFacebookVideo({ videoUrl, description }) {
   const { pageId } = cfg();
-  const r = await call("post", `${pageId}/videos`, {
-    file_url: videoUrl,
-    description,
-  });
+  const pageToken = await getPageToken();
+  const r = await call(
+    "post",
+    `${pageId}/videos`,
+    { file_url: videoUrl, description },
+    pageToken,
+  );
   return r.id;
 }
 
