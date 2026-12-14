@@ -6,6 +6,7 @@ const cloudinary = require("cloudinary").v2;
 const Product = require("../models/product");
 const SocialPost = require("../models/socialPost");
 const SocialAccount = require("../models/socialAccount");
+const captions = require("../utils/socialCaptions");
 const { getValidTikTokAccessToken } = require("../middleware/tiktpkTokens");
 const catchAsyncErrors = require("../middleware/catchAsyncErrors");
 const ErrorHandler = require("../utils/ErrorHandler");

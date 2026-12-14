@@ -20,7 +20,7 @@ async function saveTikTokTokens({ userId, providerId, tokenData }) {
         now + tokenData.refresh_expires_in * 1000,
       ),
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true },
+    { upsert: true, returnDocument: "after", setDefaultsOnInsert: true },
   );
 }
 
