@@ -179,16 +179,15 @@ router.get("/tiktok", tiktokAuthLimiter, (req, res) => {
 
   const state = createSignedState(); // was: crypto.randomBytes(...) + res.cookie(...)
 
-  const url =
-    "https://www.tiktok.com/v2/auth/authorize/" +
-    "?client_key=" +
-    TIKTOK_CLIENT_KEY +
-    "&scope=user.info.basic" +
-    "&response_type=code" +
-    "&redirect_uri=" +
-    encodeURIComponent(TIKTOK_REDIRECT_URI) +
-    "&state=" +
-    state;
+  const params = new URLSearchParams({
+    client_key: TIKTOK_CLIENT_KEY,
+    scope: "user.info.basic,video.publish,video.upload",
+    response_type: "code",
+    redirect_uri: TIKTOK_REDIRECT_URI,
+    state,
+  });
+
+  const url = `https://www.tiktok.com/v2/auth/authorize/?${params.toString()}`;
   res.redirect(url);
 });
 
