@@ -22,6 +22,7 @@ const transaction = require("./controllers/transactions");
 const order = require("./controllers/order");
 const meta = require("./controllers/meta");
 const social = require("./controllers/social");
+const tiktok = require("./controllers/tiktokFeed");
 const feed = require("./controllers/feeds");
 const mongoose = require("mongoose");
 const connectDatabase = require("./config/db");
@@ -134,6 +135,7 @@ app.use("/api/v2/transaction", transaction);
 app.use("/api/v2/feeds", feed);
 app.use("/api/v2/meta", meta);
 app.use("/api/v2/social", social);
+app.use("/api/v2/tiktok", tiktok);
 
 app.use(ErrorHandler);
 
