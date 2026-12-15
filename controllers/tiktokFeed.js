@@ -2,7 +2,7 @@
 // Serves your products as a TikTok catalog CSV: one row per color + size (one SKU per row).
 
 const express = require("express");
-const Product = require("../models/Product");
+const Product = require("../models/product");
 
 const router = express.Router();
 
