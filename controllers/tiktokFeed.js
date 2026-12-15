@@ -2,11 +2,11 @@
 // Serves your products as a TikTok catalog CSV: one row per color + size (one SKU per row).
 
 const express = require("express");
-const Product = require("../models/product");
+const Product = require("../models/Product");
 
 const router = express.Router();
 
-const SITE_URL = "https://ninetyone.co.ke";
+const SITE_URL = process.env.SITE_URL || "https://ninetyone.co.ke";
 const FEED_TOKEN = process.env.TIKTOK_FEED_TOKEN; // optional shared secret
 
 const HEADERS = [
@@ -26,6 +26,8 @@ const HEADERS = [
   "size",
   "gender",
   "material",
+  "google_product_category",
+  "product_type",
 ];
 
 const GENDER = { men: "male", women: "female", unisex: "unisex" };
@@ -51,6 +53,33 @@ const describe = (p, color) =>
     .filter(Boolean)
     .join(" ");
 
+// Google's taxonomy (TikTok only reads the first three levels).
+// Keys are your category/subcategory slugs. Add any categories you sell.
+const GOOGLE_CATEGORY = {
+  shirts: "Apparel & Accessories > Clothing > Shirts & Tops",
+  "t-shirts": "Apparel & Accessories > Clothing > Shirts & Tops",
+  tshirts: "Apparel & Accessories > Clothing > Shirts & Tops",
+  polos: "Apparel & Accessories > Clothing > Shirts & Tops",
+  jeans: "Apparel & Accessories > Clothing > Pants",
+  trousers: "Apparel & Accessories > Clothing > Pants",
+  pants: "Apparel & Accessories > Clothing > Pants",
+  shorts: "Apparel & Accessories > Clothing > Shorts",
+  jackets: "Apparel & Accessories > Clothing > Outerwear",
+  hoodies: "Apparel & Accessories > Clothing > Outerwear",
+  sweaters: "Apparel & Accessories > Clothing > Outerwear",
+  shoes: "Apparel & Accessories > Shoes",
+};
+const DEFAULT_GOOGLE_CATEGORY = "Apparel & Accessories > Clothing";
+
+const googleCategory = (p) =>
+  GOOGLE_CATEGORY[p.subcategory?.slug] ||
+  GOOGLE_CATEGORY[p.category?.slug] ||
+  DEFAULT_GOOGLE_CATEGORY;
+
+// Your own category path, max three levels, e.g. "Men > Shirts > Cargo"
+const productType = (p) =>
+  [p.sex, p.category?.name, p.subcategory?.name].filter(Boolean).join(" > ");
+
 const rowsFor = (p) => {
   // TikTok: price = regular price, sale_price = discounted price
   const onSale = p.originalPrice && p.originalPrice > p.basePrice;
@@ -73,7 +102,7 @@ const rowsFor = (p) => {
           "new",
           price,
           salePrice,
-          // ASSUMPTION: adjust to your real product page URL pattern
+          // Matches your product page pattern: https://ninetyone.co.ke/product/<slug>
           `${SITE_URL}/product/${p.slug}?color=${encodeURIComponent(v.color.name)}&size=${encodeURIComponent(s.size)}`,
           imgs[0],
           imgs.slice(1, 10).join(","),
@@ -82,6 +111,8 @@ const rowsFor = (p) => {
           s.size,
           GENDER[(p.sex || "").toLowerCase()] || "",
           p.material || "",
+          googleCategory(p),
+          productType(p),
         ]
           .map(esc)
           .join(","),
@@ -110,6 +141,3 @@ router.get("/feeds/tiktok.csv", async (req, res) => {
 });
 
 module.exports = router;
-
-// In server.js:  app.use(require("./routes/tiktokFeed"));
-// Feed URL:      https://yoursite.com/feeds/tiktok.csv?token=YOUR_SECRET
