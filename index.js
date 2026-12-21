@@ -101,13 +101,14 @@ app.get("/sitemap.xml", async (req, res) => {
     const staticPages = [
       "",
       "/shop",
-      "shipping",
-      "return-policy",
-      "faqs",
+      "/shipping",
+      "/return-policy",
+      "/faqs",
       "/store-locator",
       "/contact-us",
-      "our-story",
-    ]; // edit to match your site
+      "/our-story",
+    ];
+
     const staticUrls = staticPages
       .map((p) => `<url><loc>https://ninetyone.co.ke${p}</loc></url>`)
       .join("");
@@ -123,6 +124,7 @@ app.get("/sitemap.xml", async (req, res) => {
 
     res.header("Content-Type", "application/xml");
     res.send(`<?xml version="1.0" encoding="UTF-8"?>
+
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${staticUrls}
 ${productUrls}
