@@ -1,6 +1,7 @@
 const express = require("express");
 require("dotenv").config();
 const cors = require("cors");
+const Product = require("./models/product");
 const bodyParser = require("body-parser");
 const cookieParser = require("cookie-parser");
 const passport = require("passport");
@@ -93,6 +94,43 @@ app.use(
 //   }),
 // );
 
+app.get("/sitemap.xml", async (req, res) => {
+  try {
+    const products = await Product.find({}, "slug updatedAt").lean();
+
+    const staticPages = [
+      "",
+      "/shop",
+      "shipping",
+      "return-policy",
+      "faqs",
+      "/store-locator",
+      "/contact-us",
+      "our-story",
+    ]; // edit to match your site
+    const staticUrls = staticPages
+      .map((p) => `<url><loc>https://ninetyone.co.ke${p}</loc></url>`)
+      .join("");
+
+    const productUrls = products
+      .map(
+        (p) => `<url>
+  <loc>https://ninetyone.co.ke/product/${p.slug}</loc>
+  <lastmod>${new Date(p.updatedAt).toISOString()}</lastmod>
+</url>`,
+      )
+      .join("");
+
+    res.header("Content-Type", "application/xml");
+    res.send(`<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${staticUrls}
+${productUrls}
+</urlset>`);
+  } catch (err) {
+    res.status(500).send("Error generating sitemap");
+  }
+});
 app.use((req, res, next) => {
   res.setHeader("Vary", "Origin");
   res.setHeader("Cache-Control", "no-store");
