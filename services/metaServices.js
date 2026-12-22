@@ -163,6 +163,43 @@ async function postFacebookVideo({ videoUrl, description }) {
 
 /* ─── Instagram ─── */
 
+// Cloudinary transformation that forces a JPEG (the only format Instagram accepts
+// for feed images) and caps the width at 1080px without changing the aspect ratio.
+const IG_TRANSFORM = "f_jpg,q_90,w_1080,c_limit";
+const CLOUDINARY_IMAGE =
+  /^https:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\//;
+
+// Download the image ourselves first. This does two things:
+//  1. Warms Cloudinary's CDN, so Meta doesn't time out on a first, uncached request.
+//  2. Confirms the URL is public and really serves a JPEG.
+// If the original isn't a reachable JPEG, fall back to a JPEG-converted copy.
+// If Cloudinary refuses that transformation (e.g. "Strict transformations" is on),
+// the check fails and the original URL is used, exactly as before.
+async function instagramSafeUrl(url) {
+  if (!CLOUDINARY_IMAGE.test(url)) return url;
+
+  const candidates = [
+    url,
+    url.replace("/image/upload/", `/image/upload/${IG_TRANSFORM}/`),
+  ];
+  for (const candidate of candidates) {
+    try {
+      const r = await axios.get(candidate, {
+        responseType: "arraybuffer",
+        timeout: 20000,
+        maxContentLength: 8 * 1024 * 1024,
+        validateStatus: (s) => s === 200,
+      });
+      if (/image\/jpeg/i.test(r.headers["content-type"] || "")) {
+        return candidate;
+      }
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return url;
+}
+
 async function publishContainer(creationId) {
   const { igId } = cfg();
   const r = await call("post", `${igId}/media_publish`, {
@@ -174,22 +211,24 @@ async function publishContainer(creationId) {
 // 1 image -> single post. 2-10 images -> carousel. Images must be JPEG.
 async function postInstagramImages({ images, caption }) {
   const { igId } = cfg();
+  const urls = await Promise.all(images.map(instagramSafeUrl));
   let creationId;
 
-  if (images.length === 1) {
+  if (urls.length === 1) {
     ({ id: creationId } = await call("post", `${igId}/media`, {
-      image_url: images[0],
+      image_url: urls[0],
       caption,
     }));
   } else {
-    const children = await Promise.all(
-      images.map((image_url) =>
-        call("post", `${igId}/media`, {
-          image_url,
-          is_carousel_item: true,
-        }).then((r) => r.id),
-      ),
-    );
+    // One at a time (not in parallel) so Meta isn't fetching many images at once
+    const children = [];
+    for (const image_url of urls) {
+      const r = await call("post", `${igId}/media`, {
+        image_url,
+        is_carousel_item: true,
+      });
+      children.push(r.id);
+    }
     ({ id: creationId } = await call("post", `${igId}/media`, {
       media_type: "CAROUSEL",
       children: children.join(","),
