@@ -250,6 +250,7 @@ async function postInstagramReel({ videoUrl, caption }) {
   });
   await waitForContainer(id, { tries: 60, delay: 3000 }); // video can take minutes
   return publishContainer(id);
+  // done
 }
 
 module.exports = {
