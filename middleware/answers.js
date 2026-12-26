@@ -1,10 +1,10 @@
 // Your saved answers. Edit freely: add entries, change keywords, rewrite replies.
 // - keywords: whole words or phrases (lowercase, no punctuation). "m-pesa" is matched as "m pesa".
-// - The entry with the MOST matching keywords wins; on a tie, the one higher in the list wins.
-// - Keep replies under ~300 characters so they stay cheap SMS.
-// - Anything in [EDIT: ...] is a placeholder you must replace (a warning is logged at startup).
-// - NOTE: greetings (hi/hello/habari...) are NOT handled here — products.js routes them
-//   to the category menu and uses them to recover opted-out customers.
+// - Up to two topics are answered per message, strongest match first.
+// - generic: used only when no specific topic matched.
+// - maxWords: used only for short messages ("thanks", "help").
+// - Keep replies under ~300 characters.
+// - Greeting-only messages are handled in greeting.js.
 
 const SUPPORT = process.env.STORE_PHONE || "0112866754";
 const SITE = (process.env.SITE_URL || "www.ninetyone.co.ke").replace(/\/$/, "");
@@ -25,10 +25,11 @@ const answers = [
       "saa ngapi mnafungua",
     ],
     answer:
-      "We're open Mon-Sat 10am-7pm. Orders on the website are accepted 24/7.",
+      "We're open Mon-Sat, 10am-7pm. You can order on our website any time, day or night.",
   },
   {
     name: "location",
+    // Not "mko"/"iko" alone: "mko na jeans?" is a product question
     keywords: [
       "where",
       "where are you",
@@ -36,13 +37,12 @@ const answers = [
       "located",
       "address",
       "directions",
-      "mko",
-      "iko",
       "mko wapi",
+      "iko wapi",
       "mnapatikana wapi",
     ],
     answer:
-      "You are welcome! Find us at Hison Plaza, Biashara Street, 2nd floor, shop 203. " +
+      "Karibu! Find us at Hison Plaza, Biashara Street, 2nd floor, shop 203. " +
       "We're open Mon-Sat 10am-7pm. Map: https://maps.app.goo.gl/DXPNDgJoRXwkwc6F8",
   },
   {
@@ -61,14 +61,15 @@ const answers = [
       "mna deliver",
     ],
     answer:
-      "We deliver across Kenya, or you can pick up in-store for free. Delivery cost is shown at checkout. " +
-      "Express delivery available in Nairobi within the hour. Typical delivery time: 1-3 days Nairobi, 3-5 days elsewhere.",
+      "Yes, we deliver across Kenya, or you can pick up in-store for free. Delivery cost is shown at checkout. " +
+      "Express delivery within the hour is available in Nairobi. Typical time: 1-3 days Nairobi, 3-5 days elsewhere.",
   },
   {
     name: "payment",
     keywords: [
       "nalipa wapi",
       "payment",
+      "pay",
       "mpesa",
       "m pesa",
       "cod",
@@ -78,8 +79,8 @@ const answers = [
       "malipo",
     ],
     answer:
-      "We accept M-Pesa, cash on delivery, and store credit. You choose at checkout" +
-      (SITE ? ": " + SITE : "."),
+      "You can pay by M-Pesa, cash on delivery or store credit. Just choose at checkout: " +
+      SITE,
   },
   {
     name: "returns",
@@ -94,20 +95,24 @@ const answers = [
       "rudisha",
     ],
     answer:
-      "Returns/exchanges within 7 days with the tag attached. For help with a return call " +
+      "No worries, returns/exchanges are accepted within 7 days with the tag attached. For help call " +
       SUPPORT +
       ".",
   },
-  // {
-  //   name: "sizes",
-  //   keywords: ["size", "sizes", "sizing", "fit", "saizi"],
-  //   answer:
-  //     "Each product page has a size guide" +
-  //     (SITE ? " at " + SITE : "") +
-  //     ". Not sure? Call " +
-  //     SUPPORT +
-  //     " and we'll help you pick.",
-  // },
+  {
+    name: "ordering",
+    keywords: [
+      "how to order",
+      "how do i order",
+      "nawezaje order",
+      "naorder aje",
+    ],
+    answer:
+      "Ordering is easy: shop at " +
+      SITE +
+      " and check out. " +
+      "You can also tell me what you're looking for, e.g. jeans.",
+  },
   {
     name: "deals",
     keywords: [
@@ -124,12 +129,11 @@ const answers = [
       "punguzo",
     ],
     answer:
-      "Sign in on our website for exclusive deals and loyalty points" +
-      (SITE ? ": " + SITE : "") +
-      ".",
+      "Sign in on our website for exclusive deals and loyalty points: " + SITE,
   },
   {
     name: "contact",
+    generic: true,
     keywords: [
       "contact",
       "call",
@@ -138,18 +142,29 @@ const answers = [
       "human",
       "agent",
       "speak",
-      "help",
       "support",
-      "msaada",
-      "mnaweza kunisaidia",
     ],
     answer:
-      "Call or WhatsApp us on " + SUPPORT + " and a team member will help you.",
+      "Sure, call or WhatsApp us on " +
+      SUPPORT +
+      " and a team member will help you.",
+  },
+  {
+    name: "help",
+    generic: true,
+    maxWords: 4,
+    keywords: ["help", "msaada", "mnaweza kunisaidia"],
+    answer:
+      "Of course! Ask me about products, delivery, payment, returns or your order. To talk to a person, call " +
+      SUPPORT +
+      ".",
   },
   {
     name: "thanks",
+    generic: true,
+    maxWords: 4,
     keywords: ["thanks", "thank you", "asante", "shukran", "sawa"],
-    answer: "You're welcome! Anything else, just text us.",
+    answer: "You're most welcome! 😊 I'm here if you need anything else.",
   },
 ];
 
@@ -157,43 +172,67 @@ const answers = [
 const stem = (w) =>
   w.length > 3 && w.endsWith("s") && !w.endsWith("ss") ? w.slice(0, -1) : w;
 
-// Accepted forms of a keyword word: itself + its stem + common suffixes.
-// "deliver" matches "delivery"/"delivered", "discount" matches "discounted",
-// but "where" no longer matches "wherever" and "thanks" not "thanksgiving".
+// Accepted forms of a keyword word: itself + its stem + common suffixes
 const variants = (w) => {
   const s = stem(w);
   return [w, s, s + "y", s + "ed", s + "ing", s + "es"];
 };
 
-/** Returns the best saved answer for a message, or null if nothing matches. */
-function matchAnswer(text) {
-  const toks = new Set(
-    String(text)
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean)
-      .map(stem),
-  );
+// Real words that look like typos of a keyword
+const NOT_TYPOS = new Set(["shopping", "closet"]);
 
-  let best = null;
-  let bestScore = 0;
-  for (const entry of answers) {
-    // Every word of a keyword must appear: "opening hours" needs both "open" and "hour(s)"
-    const score = entry.keywords.filter((k) =>
-      k
-        .toLowerCase()
-        .split(/\s+/)
-        .filter(Boolean)
-        .every((w) => variants(w).some((v) => toks.has(v))),
-    ).length;
-    if (score > bestScore) {
-      best = entry;
-      bestScore = score;
-    }
-  }
-  return best ? best.answer : null;
+// One wrong, missing, extra or swapped letter in a longer word ("delivary")
+function isTypo(a, b) {
+  if (a.length < 6 || b.length < 6 || a[0] !== b[0] || NOT_TYPOS.has(a))
+    return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return (
+    a.slice(i + 1) === b.slice(i + 1) ||
+    a.slice(i + 1) === b.slice(i) ||
+    a.slice(i) === b.slice(i + 1) ||
+    (a[i] === b[i + 1] &&
+      a[i + 1] === b[i] &&
+      a.slice(i + 2) === b.slice(i + 2))
+  );
+}
+
+/** Returns the saved answer(s) for a message, or null if nothing matches. */
+function matchAnswer(text) {
+  const toks = String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(stem);
+  const has = (w) =>
+    variants(w).some((v) => toks.includes(v)) || toks.some((t) => isTypo(t, w));
+
+  let found = answers
+    .map((entry) => ({
+      entry,
+      score: entry.keywords.filter((k) => k.split(" ").every(has)).length,
+    }))
+    .filter(
+      ({ entry, score }) =>
+        score && (!entry.maxWords || toks.length <= entry.maxWords),
+    )
+    .sort((a, b) => b.score - a.score)
+    .map(({ entry }) => entry);
+
+  const specific = found.filter((e) => !e.generic);
+  if (specific.length) found = specific;
+  // The location answer already includes opening hours
+  if (found.some((e) => e.name === "location"))
+    found = found.filter((e) => e.name !== "hours");
+
+  return found.length
+    ? found
+        .slice(0, 2)
+        .map((e) => e.answer)
+        .join("\n\n")
+    : null;
 }
 
 module.exports = { answers, matchAnswer, SUPPORT };
