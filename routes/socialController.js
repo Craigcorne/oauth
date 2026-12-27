@@ -19,7 +19,7 @@ const PLATFORMS = ["facebook", "instagram", "tiktok"];
 const TIKTOK_MAX_UPLOADS = 5; // TikTok allows 5 pending API uploads per 24h
 const DAY_MS = 24 * 60 * 60 * 1000;
 const TZ_OFFSET_MS = 3 * 60 * 60 * 1000; // Africa/Nairobi (UTC+3)
-
+const IG_LOCATION_ID = process.env.META_PAGE_ID;
 /* ─── Helpers ─── */
 
 const cleanPlatforms = (list) =>
@@ -103,7 +103,11 @@ const runMeta = (platform, groups, intro) => {
     return attempt(platform, g.label, caption, () =>
       platform === "facebook"
         ? meta.postFacebookPhotos({ images: g.images, message: caption })
-        : meta.postInstagramImages({ images: g.images, caption }),
+        : meta.postInstagramImages({
+            images: g.images,
+            caption,
+            locationId: IG_LOCATION_ID,
+          }),
     );
   });
 };
@@ -272,7 +276,11 @@ exports.createVideoPost = catchAsyncErrors(async (req, res) => {
     tasks.push(
       meta.instagramReady()
         ? attempt("instagram", "video", metaText, () =>
-            meta.postInstagramReel({ videoUrl, caption: metaText }),
+            meta.postInstagramReel({
+              videoUrl,
+              caption: metaText,
+              locationId: IG_LOCATION_ID,
+            }),
           )
         : failure(
             "instagram",
