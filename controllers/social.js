@@ -14,6 +14,7 @@ const staffOnly = (req, res, next) =>
 
 const guard = [isAuthenticated, staffOnly];
 
+console.log({ guard: typeof guard, getAccounts: typeof c.getAccounts });
 // Dashboard data
 router.get("/accounts", guard, c.getAccounts);
 router.get("/history", guard, c.getHistory);
