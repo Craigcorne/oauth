@@ -209,7 +209,7 @@ async function publishContainer(creationId) {
 }
 
 // 1 image -> single post. 2-10 images -> carousel. Images must be JPEG.
-async function postInstagramImages({ images, caption, locationId }) {
+async function postInstagramImages({ images, caption }) {
   const { igId } = cfg();
   const urls = await Promise.all(images.map(instagramSafeUrl));
   let creationId;
@@ -218,7 +218,6 @@ async function postInstagramImages({ images, caption, locationId }) {
     ({ id: creationId } = await call("post", `${igId}/media`, {
       image_url: urls[0],
       caption,
-      ...location,
     }));
   } else {
     // One at a time (not in parallel) so Meta isn't fetching many images at once
@@ -241,14 +240,13 @@ async function postInstagramImages({ images, caption, locationId }) {
   return publishContainer(creationId);
 }
 
-async function postInstagramReel({ videoUrl, caption, locationId }) {
+async function postInstagramReel({ videoUrl, caption }) {
   const { igId } = cfg();
   const { id } = await call("post", `${igId}/media`, {
     media_type: "REELS",
     video_url: videoUrl,
     caption,
     share_to_feed: true,
-    ...(locationId && { location_id: locationId }),
   });
   await waitForContainer(id, { tries: 60, delay: 3000 }); // video can take minutes
   return publishContainer(id);
